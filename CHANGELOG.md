@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.43 – 2026-11-30
+
+- Both magnifier shapes now have a dark gray outline.
+- Screenshot guide lines remain one pixel wide and blend softly with the background.
+
 ## 0.1.42 – 2026-11-30
 
 - **Merge images side by side:** select two images in the library or quick panel and choose *Merge side by side*. The first image you select goes on the left. The result is saved as a new image in history, and both originals stay in place.

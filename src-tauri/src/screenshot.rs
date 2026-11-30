@@ -209,8 +209,12 @@ unsafe fn draw_guides(state: &Overlay, cursor: (i32, i32), clip: RECT) {
             for x in line.left as usize..line.right as usize {
                 let offset = (y * state.w as usize + x) * 4;
                 let luminance = u32::from(desktop[offset + 2]) * 54 + u32::from(desktop[offset + 1]) * 183 + u32::from(desktop[offset]) * 19;
-                let shade = if luminance < 128 * 256 { 225 } else { 40 };
-                back[offset..offset + 4].copy_from_slice(&[shade, shade, shade, 255]);
+                let shade = if luminance < 128 * 256 { 184 } else { 76 };
+                // Blend neutral gray into the desktop for a subtle line on light and dark areas.
+                let blend = |channel| ((u16::from(channel) * 3 + shade * 2) / 5) as u8;
+                back[offset..offset + 4].copy_from_slice(&[
+                    blend(desktop[offset]), blend(desktop[offset + 1]), blend(desktop[offset + 2]), 255,
+                ]);
             }
         }
     }
@@ -310,7 +314,7 @@ unsafe fn render(state: &Overlay, dc: HDC, clip: RECT) {
             SelectObject(back,previous); DeleteObject(pen);
         }
         RestoreDC(back,saved);
-        let pen=CreatePen(PS_SOLID,2,0x00ffffff); let previous=SelectObject(back,pen);
+        let pen=CreatePen(PS_SOLID,2,0x00595457); let previous=SelectObject(back,pen);
         let brush=SelectObject(back,GetStockObject(NULL_BRUSH));
         match lens.shape {
             MagnifierShape::Round => Ellipse(back, left, top, right, bottom),
@@ -642,8 +646,8 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         assert_eq!(GetPixel(state.back.dc,450,450),(450%256) | ((450%256)<<8));
         state.guides = CaptureVisibility::Always;
         render(&state,state.back.dc,RECT{left:0,top:0,right:w,bottom:h});
-        assert_eq!(GetPixel(state.back.dc,122,40),0x00e1e1e1);
-        assert_eq!(GetPixel(state.back.dc,122,200),0x00282828);
+        assert_eq!(GetPixel(state.back.dc,122,40),146 | (97<<8) | (73<<16));
+        assert_eq!(GetPixel(state.back.dc,122,200),103 | (150<<8) | (30<<16));
         assert_eq!(GetPixel(state.back.dc,121,40),121 | (40<<8));
         assert_eq!(GetPixel(state.back.dc,123,40),123 | (40<<8));
         GdiFlush();
