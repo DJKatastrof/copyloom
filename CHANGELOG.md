@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.45 – 2026-11-30
+
+- Screen capture reuses the magnifier's outline and samples each magnified pixel once, reducing redraw work as you move the mouse.
+- Area selection has a thin outline that turns white over dark areas and gray over light areas. It remains visible at 0% selection opacity.
+
 ## 0.1.44 – 2026-11-30
 
 - Adjust the magnifier size from 50% to 150%. Its smooth outline adapts to the background, and the image inside stays pixel-sharp.

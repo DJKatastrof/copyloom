@@ -1,5 +1,5 @@
 //! Frozen, physical-pixel desktop selection. Allocates only while capturing.
-use std::{ptr::null_mut, sync::atomic::{AtomicBool, AtomicU32, Ordering}};
+use std::{cell::RefCell, ops::Range, ptr::null_mut, sync::atomic::{AtomicBool, AtomicU32, Ordering}};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{WindowsAndMessaging::*, Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, SetCapture, ReleaseCapture, SetFocus, VK_CONTROL}, HiDpi::*}};
 use tauri::{Emitter, Manager};
 use windows_sys::Win32::UI::Controls::{MEASUREITEMSTRUCT, DRAWITEMSTRUCT, ODT_MENU, ODS_SELECTED};
@@ -51,6 +51,7 @@ struct Overlay {
     selection_color: SelectionTint,
     show_dimensions: bool,
     lens: Lens,
+    lens_raster: RefCell<Option<LensRaster>>,
     ctrl_held: bool,
 }
 impl Overlay {
@@ -100,11 +101,105 @@ const MAGNIFIER_CORNER_RADIUS: f32 = 10.0;
 const POINTER_RADIUS: i32 = 7;
 const GUIDE_GAP: i32 = POINTER_RADIUS + 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Lens {
     width: i32,
     height: i32,
     shape: MagnifierShape,
+}
+
+struct LensEdge {
+    x: usize,
+    coverage: f32,
+    inner: f32,
+}
+
+struct LensRow {
+    interior: Range<usize>,
+    edges: Vec<LensEdge>,
+}
+
+/// Lens geometry is fixed during a capture. Keep its antialiasing and zoom mapping off the paint path.
+struct LensRaster {
+    lens: Lens,
+    rows: Vec<LensRow>,
+    columns: Vec<(i32, Range<usize>)>,
+    pixels: Vec<[u8; 4]>,
+    cursor: Option<(i32, i32)>,
+}
+
+impl LensRaster {
+    fn new(lens: Lens) -> Self {
+        let (half_width, half_height) = (lens.width as f32 / 2.0, lens.height as f32 / 2.0);
+        let radius = match lens.shape { MagnifierShape::Round => half_height, MagnifierShape::RoundedRectangle => MAGNIFIER_CORNER_RADIUS };
+        let rows = (0..lens.height).map(|y| {
+            let qy = (y as f32 + 0.5 - half_height).abs() - half_height + radius;
+            let mut row = LensRow { interior: 0..0, edges: Vec::new() };
+            for x in 0..lens.width {
+                let qx = (x as f32 + 0.5 - half_width).abs() - half_width + radius;
+                let (outside_x, outside_y) = (qx.max(0.0), qy.max(0.0));
+                let distance = (outside_x * outside_x + outside_y * outside_y).sqrt() + qx.max(qy).min(0.0) - radius;
+                let coverage = (0.5 - distance).clamp(0.0, 1.0);
+                if coverage == 0.0 { continue; }
+                let inner = (-0.5 - distance).clamp(0.0, 1.0);
+                if inner == 1.0 {
+                    if row.interior.is_empty() { row.interior.start = x as usize; }
+                    row.interior.end = x as usize + 1;
+                } else {
+                    row.edges.push(LensEdge { x: x as usize, coverage, inner });
+                }
+            }
+            row
+        }).collect();
+        let center = lens.width / 2;
+        let columns = (zoom_offset(-center)..=zoom_offset(center - 1)).map(|source| {
+            let start = center + source * MAGNIFIER_ZOOM - MAGNIFIER_ZOOM / 2;
+            let end = (start + MAGNIFIER_ZOOM).min(lens.width);
+            (source, start.max(0) as usize..end as usize)
+        }).collect();
+        let pixels = vec![[0; 4]; (lens.width * lens.height) as usize];
+        Self { lens, rows, columns, pixels, cursor: None }
+    }
+
+    fn update(&mut self, desktop: &[u8], size: (i32, i32), cursor: (i32, i32)) {
+        if self.cursor == Some(cursor) { return; }
+        self.cursor = Some(cursor);
+        let (width, height) = (self.lens.width as usize, self.lens.height as usize);
+        let (cx, cy) = (width / 2, height / 2);
+        let mut previous_source_row = None;
+        for y in 0..height {
+            let source_y = cursor.1 + zoom_offset(y as i32 - cy as i32);
+            let start = y * width;
+            if previous_source_row == Some(source_y) {
+                self.pixels.copy_within(start - width..start, start);
+            } else {
+                let row = &mut self.pixels[start..start + width];
+                for (offset, range) in &self.columns {
+                    let [blue, green, red] = frozen_color(desktop, size, (cursor.0 + offset, source_y)).unwrap_or([49, 38, 40]);
+                    row[range.clone()].fill([blue, green, red, 255]);
+                }
+            }
+            previous_source_row = Some(source_y);
+        }
+
+        // Apply the reticle after expanding the rows, so copies never carry it into neighboring pixels.
+        for y in (0..height).filter(|y| y.abs_diff(cy) >= 9) {
+            shade_lens_line(&mut self.pixels[y * width + cx]);
+        }
+        for x in (0..width).filter(|x| x.abs_diff(cx) >= 9) {
+            shade_lens_line(&mut self.pixels[cy * width + x]);
+        }
+    }
+}
+
+fn zoom_offset(distance: i32) -> i32 {
+    (distance + MAGNIFIER_ZOOM / 2).div_euclid(MAGNIFIER_ZOOM)
+}
+
+fn shade_lens_line(pixel: &mut [u8; 4]) {
+    let [blue, green, red, _] = *pixel;
+    let shade = if luminance([blue, green, red]) < 128 { 224 } else { 48 };
+    for channel in &mut pixel[..3] { *channel = ((u16::from(*channel) + shade) / 2) as u8; }
 }
 impl Lens {
     fn new(size: MagnifierSize, shape: MagnifierShape, scale: Option<u16>) -> Self {
@@ -176,8 +271,9 @@ fn decorations(w:i32,h:i32,pointer:Pointer)->Vec<RECT> {
     if pointer.guides {
         parts.extend(guide_lines(cursor, w, h));
     }
-    if let Some(s)=pointer.measured_selection(w,h) {
-        parts.extend(label_boxes(s));
+    if let Some(selected) = pointer.selection(w, h) {
+        parts.extend(selection_border(selected));
+        if pointer.show_dimensions { parts.extend(label_boxes(selected)); }
     }
     parts
 }
@@ -216,6 +312,29 @@ fn damage(w:i32,h:i32,before:Pointer,after:Pointer)->Vec<RECT> {
 fn magnifier_bounds(rect: RECT) -> RECT {
     RECT { left: rect.left - 4, top: rect.top - 4, right: rect.right + 4, bottom: rect.bottom + 4 }
 }
+fn selection_border(rect: RECT) -> [RECT; 4] {
+    [
+        RECT { bottom: rect.top + 1, ..rect },
+        RECT { top: rect.bottom - 1, ..rect },
+        RECT { right: rect.left + 1, ..rect },
+        RECT { left: rect.right - 1, ..rect },
+    ]
+}
+
+unsafe fn draw_selection_border(state: &Overlay, selection: RECT, clip: RECT) {
+    let desktop = state.desktop.pixels();
+    let back = std::slice::from_raw_parts_mut(state.back.bits, state.back.len);
+    for edge in selection_border(selection).into_iter().filter_map(|edge| intersect(edge, clip)) {
+        for y in edge.top..edge.bottom {
+            for x in edge.left..edge.right {
+                let start = (y as usize * state.w as usize + x as usize) * 4;
+                let [blue, green, red] = desktop[start..start + 3].try_into().unwrap();
+                let shade = if luminance([blue, green, red]) < 128 { 248 } else { 108 };
+                back[start..start + 4].copy_from_slice(&[shade, shade, shade, 255]);
+            }
+        }
+    }
+}
 fn guide_lines((x, y): (i32, i32), w: i32, h: i32) -> [RECT; 4] {
     [
         RECT { left: x, top: 0, right: x + 1, bottom: y - GUIDE_GAP },
@@ -228,7 +347,6 @@ unsafe fn draw_guides(state: &Overlay, cursor: (i32, i32), clip: RECT) {
     let guides = guide_lines(cursor, state.w, state.h);
     let mut visible = guides.into_iter().filter_map(|guide| intersect(clip, guide)).peekable();
     if visible.peek().is_none() { return; }
-    GdiFlush();
     let desktop = state.desktop.pixels();
     let back = std::slice::from_raw_parts_mut(state.back.bits, state.back.len);
     for line in visible {
@@ -268,47 +386,44 @@ unsafe fn draw_pointer(state: &Overlay, (x, y): (i32, i32)) {
 /// Rasterize the lens boundary with subpixel coverage while sampling the desktop with nearest neighbor.
 unsafe fn draw_magnifier(state: &Overlay, lens: Lens, rect: RECT, cursor: (i32, i32), clip: RECT) {
     let Some(area) = intersect(clip, rect) else { return; };
-    GdiFlush();
     let desktop = state.desktop.pixels();
     let back = std::slice::from_raw_parts_mut(state.back.bits, state.back.len);
     let size = (state.w, state.h);
+    let mut cache = state.lens_raster.borrow_mut();
+    if cache.as_ref().is_none_or(|entry| entry.lens != lens) {
+        *cache = Some(LensRaster::new(lens));
+    }
+    let raster = cache.as_mut().expect("the lens raster was initialized");
+    raster.update(desktop, size, cursor);
+
     let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
     let surrounding = [(rect.left - 1, cy), (rect.right, cy), (cx, rect.top - 1), (cx, rect.bottom)]
         .into_iter().filter_map(|point| frozen_color(desktop, size, point)).map(luminance);
     let (brightness, count) = surrounding.fold((0u32, 0u32), |(sum, count), next| (sum + next, count + 1));
     let ring = if brightness < 128 * count.max(1) { [232, 230, 232] } else { [89, 84, 87] };
-    let (half_width, half_height) = (lens.width as f32 / 2.0, lens.height as f32 / 2.0);
-    let radius = match lens.shape { MagnifierShape::Round => half_height, MagnifierShape::RoundedRectangle => MAGNIFIER_CORNER_RADIUS };
-    let offset = |distance: i32| (distance + MAGNIFIER_ZOOM / 2).div_euclid(MAGNIFIER_ZOOM);
+    let left = (area.left - rect.left) as usize;
+    let right = (area.right - rect.left) as usize;
+    let width = lens.width as usize;
 
     for y in area.top..area.bottom {
-        let dy = y - cy;
-        let qy = (dy as f32 + 0.5).abs() - half_height + radius;
-        let sy = cursor.1 + offset(dy);
-        for x in area.left..area.right {
-            let dx = x - cx;
-            let qx = (dx as f32 + 0.5).abs() - half_width + radius;
-            let (outside_x, outside_y) = (qx.max(0.0), qy.max(0.0));
-            let edge = (outside_x * outside_x + outside_y * outside_y).sqrt() + qx.max(qy).min(0.0) - radius;
-            let coverage = (0.5 - edge).clamp(0.0, 1.0);
-            if coverage == 0.0 { continue; }
-            let inner = (-0.5 - edge).clamp(0.0, 1.0);
-            let border = coverage - inner;
-            let start = (y as usize * state.w as usize + x as usize) * 4;
-            let mut sample = frozen_color(desktop, size, (cursor.0 + offset(dx), sy)).unwrap_or([49, 38, 40]);
-            if (dx == 0 && dy.abs() >= 9) || (dy == 0 && dx.abs() >= 9) {
-                let shade = if luminance(sample) < 128 { 224 } else { 48 };
-                sample = sample.map(|channel| ((u16::from(channel) + shade) / 2) as u8);
+        let y_in_lens = (y - rect.top) as usize;
+        let row = &raster.rows[y_in_lens];
+        let samples = &raster.pixels[y_in_lens * width..(y_in_lens + 1) * width];
+        let base = (y as usize * state.w as usize + rect.left as usize) * 4;
+        let start = row.interior.start.max(left);
+        let end = row.interior.end.min(right);
+        if start < end {
+            back[base + start * 4..base + end * 4].copy_from_slice(samples[start..end].as_flattened());
+        }
+        for edge in row.edges.iter().filter(|edge| (left..right).contains(&edge.x)) {
+            let pixel = &mut back[base + edge.x * 4..][..4];
+            let sample = samples[edge.x];
+            let border = edge.coverage - edge.inner;
+            for channel in 0..3 {
+                pixel[channel] = (f32::from(sample[channel]) * edge.inner + ring[channel] as f32 * border
+                    + f32::from(pixel[channel]) * (1.0 - edge.coverage)).round() as u8;
             }
-            if inner == 1.0 {
-                back[start..start + 3].copy_from_slice(&sample);
-            } else {
-                for channel in 0..3 {
-                    back[start + channel] = (f32::from(sample[channel]) * inner + ring[channel] as f32 * border
-                        + f32::from(back[start + channel]) * (1.0 - coverage)).round() as u8;
-                }
-            }
-            back[start + 3] = 255;
+            pixel[3] = 255;
         }
     }
 }
@@ -342,33 +457,39 @@ unsafe fn render(state: &Overlay, dc: HDC, clip: RECT) {
     if cw<=0 || ch<=0 { return; }
     let outer=SaveDC(back); IntersectClipRect(back,clip.left,clip.top,clip.right,clip.bottom);
     BitBlt(back,clip.left,clip.top,cw,ch,state.desktop.dc,clip.left,clip.top,SRCCOPY);
-    if let Some(rect) = state.anchor.and_then(|a| selection(a,state.cursor,state.w,state.h)) {
-        if let Some(area)=intersect(rect,clip).filter(|_| state.selection_color.opacity != 0) {
-            GdiFlush(); // The blit must land before the tint edits DIB memory directly.
+    let pointer = state.pointer();
+    let cursor = pointer.clamped_cursor(state.w, state.h);
+    let selected = pointer.selection(state.w, state.h);
+    let selected_area = selected.and_then(|rect| intersect(rect, clip));
+    let lens = pointer.lens.filter(|_| !state.choosing).map(|lens| (lens, lens.rect(cursor, state.w, state.h)))
+        .filter(|(_, rect)| intersect(clip, *rect).is_some());
+    let guides = pointer.guides && !state.choosing;
+    if selected_area.is_some() || lens.is_some() || guides {
+        GdiFlush(); // Complete the base blit before writing directly into the DIB.
+    }
+    if let (Some(rect), Some(area)) = (selected, selected_area) {
+        if state.selection_color.opacity != 0 {
             let stride=state.w as usize*4; let pixels=std::slice::from_raw_parts_mut(state.back.bits,state.back.len);
             for row in area.top as usize..area.bottom as usize { tint(&mut pixels[row*stride+area.left as usize*4..row*stride+area.right as usize*4], state.selection_color); }
         }
+        draw_selection_border(state, rect, clip);
     }
     if state.choosing {
         BitBlt(dc,clip.left,clip.top,cw,ch,back,clip.left,clip.top,SRCCOPY);
         RestoreDC(back,outer); return;
     }
-    let pointer = state.pointer();
-    let (x, y) = pointer.clamped_cursor(state.w, state.h);
-    if pointer.guides {
-        draw_guides(state, (x, y), clip);
+    if guides {
+        draw_guides(state, cursor, clip);
     }
-    if let Some((lens, rect)) = pointer.lens.map(|lens| (lens, lens.rect((x, y), state.w, state.h)))
-        .filter(|(_, rect)| intersect(clip, magnifier_bounds(*rect)).is_some())
-    {
-        draw_magnifier(state, lens, rect, (x, y), clip);
+    if let Some((lens, rect)) = lens {
+        draw_magnifier(state, lens, rect, cursor, clip);
     }
     if let Some(rect)=pointer.measured_selection(state.w,state.h) {
         if label_boxes(rect).into_iter().any(|label|intersect(label,clip).is_some()) { draw_measurements(back,rect,state.w,state.h); }
     }
-    let cursor_rect = pointer_bounds((x, y));
+    let cursor_rect = pointer_bounds(cursor);
     if intersect(clip, cursor_rect).is_some() {
-        draw_pointer(state, (x, y));
+        draw_pointer(state, cursor);
     }
     RestoreDC(back,outer);
     if dc!=back { BitBlt(dc,clip.left,clip.top,cw,ch,back,clip.left,clip.top,SRCCOPY); }
@@ -557,7 +678,7 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         CaptureVisibility::HoldCtrl => CaptureVisibility::HoldCtrl,
         _ => CaptureVisibility::Off,
     });
-    let mut state=Box::new(Overlay { w,h,desktop,back,closing:false,restore_focus:true,cursor:(w/2,h/2),anchor:None,result:None,choose:behavior=="choose",choosing:false,swedish:settings.language=="sv",dark:settings.theme=="dark" || (settings.theme=="system" && app.get_webview_window("main").is_some_and(|w|w.theme().ok()==Some(tauri::Theme::Dark))),menu_scale:1.0,action:Some(behavior=="edit"),magnifier:settings.capture_magnifier,guides:guide_visibility,selection_color:selection_tint(settings.capture_selection_color, settings.capture_custom_color.as_deref(), settings.capture_selection_opacity),show_dimensions:settings.capture_show_dimensions,lens:Lens::new(settings.magnifier_size, settings.magnifier_shape, settings.magnifier_scale),ctrl_held:false });
+    let mut state=Box::new(Overlay { w,h,desktop,back,closing:false,restore_focus:true,cursor:(w/2,h/2),anchor:None,result:None,choose:behavior=="choose",choosing:false,swedish:settings.language=="sv",dark:settings.theme=="dark" || (settings.theme=="system" && app.get_webview_window("main").is_some_and(|w|w.theme().ok()==Some(tauri::Theme::Dark))),menu_scale:1.0,action:Some(behavior=="edit"),magnifier:settings.capture_magnifier,guides:guide_visibility,selection_color:selection_tint(settings.capture_selection_color, settings.capture_custom_color.as_deref(), settings.capture_selection_opacity),show_dimensions:settings.capture_show_dimensions,lens:Lens::new(settings.magnifier_size, settings.magnifier_shape, settings.magnifier_scale),lens_raster:RefCell::new(None),ctrl_held:false });
     let mut cursor:POINT=std::mem::zeroed(); GetCursorPos(&mut cursor); state.cursor=(cursor.x-x,cursor.y-y);
     let class:Vec<u16>="CopyloomCaptureOverlay\0".encode_utf16().collect(); let instance=GetModuleHandleW(std::ptr::null());
     let window_class=WNDCLASSW { lpfnWndProc:Some(procedure),hInstance:instance,lpszClassName:class.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_CROSS),..std::mem::zeroed() };
@@ -670,7 +791,7 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         let screen=GetDC(null_mut()); let (desktop,back)=(Surface::new(screen,&info).unwrap(),Surface::new(screen,&info).unwrap()); ReleaseDC(null_mut(),screen);
         let mut pixels=Vec::new(); for y in 0..h { for x in 0..w { pixels.extend_from_slice(&[0,(y%256) as u8,(x%256) as u8,255]); } }
         std::slice::from_raw_parts_mut(desktop.bits,desktop.len).copy_from_slice(&pixels);
-        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(120,120),anchor:Some((80,80)),result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false),magnifier:CaptureVisibility::Always,guides:CaptureVisibility::Off,selection_color:selection_tint(CaptureSelectionColor::Blue, None, None),show_dimensions:true,lens:Lens::new(MagnifierSize::Medium, MagnifierShape::Round, None),ctrl_held:false};
+        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(120,120),anchor:Some((80,80)),result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false),magnifier:CaptureVisibility::Always,guides:CaptureVisibility::Off,selection_color:selection_tint(CaptureSelectionColor::Blue, None, None),show_dimensions:true,lens:Lens::new(MagnifierSize::Medium, MagnifierShape::Round, None),lens_raster:RefCell::new(None),ctrl_held:false};
         render(&state,state.back.dc,RECT{left:0,top:0,right:w,bottom:h});
         // Red is x and green is y in the original synthetic desktop.
         assert_eq!(GetPixel(state.back.dc,100,90),88 | (99<<8) | (27<<16));
@@ -680,7 +801,7 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         let rect = state.lens.rect((490, 490), w, h);
         assert_eq!((rect.left, rect.top), (292, 292));
         assert_eq!(GetPixel(state.back.dc,132+60,132+72),115 | (117<<8));
-        assert_eq!(GetPixel(state.back.dc,80,89),70 | (98<<8) | (27<<16)); // The first selected pixel is tinted without a border.
+        assert_eq!(GetPixel(state.back.dc,80,89),0x00f8f8f8); // The thin border is light over the dark desktop.
         assert_eq!(GetPixel(state.back.dc,79,89),79 | (89<<8));
         assert_eq!(GetPixel(state.back.dc,120,120),0x00e1e1e1); // The plus is centered on the exact pixel.
         let center = state.lens.rect((120,120),w,h);
@@ -713,9 +834,9 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         let (badge_x, badge_y) = width_badge;
         assert_eq!(GetPixel(state.back.dc, badge_x, badge_y), GetPixel(state.desktop.dc, badge_x, badge_y));
         assert_eq!(GetPixel(state.back.dc,100,90),88 | (99<<8) | (27<<16));
-        state.anchor = None;
+        state.anchor = Some((80, 80));
         state.guides = CaptureVisibility::Off;
-        for (shade, frame) in [(16, 0x00e8e6e8), (240, 0x00595457)] {
+        for (shade, frame, border) in [(16, 0x00e8e6e8, 0x00f8f8f8), (240, 0x00595457, 0x006c6c6c)] {
             GdiFlush();
             std::slice::from_raw_parts_mut(state.desktop.bits, state.desktop.len).fill(shade);
             for (shape, width) in [(MagnifierShape::Round, 232), (MagnifierShape::RoundedRectangle, 278)] {
@@ -723,6 +844,7 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
                 let lens = state.lens.rect(state.cursor, w, h);
                 assert_eq!((lens.right - lens.left, lens.bottom - lens.top), (width, 232));
                 render(&state, state.back.dc, RECT { left: 0, top: 0, right: w, bottom: h });
+                assert_eq!(GetPixel(state.back.dc, 80, 90), border);
                 let cx = (lens.left + lens.right) / 2;
                 assert_eq!(GetPixel(state.back.dc, cx, lens.top), frame);
                 assert_eq!(GetPixel(state.back.dc, cx, (lens.top + lens.bottom) / 2), u32::from(shade) * 0x010101);
@@ -755,7 +877,7 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         let pixels=std::slice::from_raw_parts_mut(desktop.bits,desktop.len);
         for (i,pixel) in pixels.chunks_exact_mut(4).enumerate() { let (x,y)=(i%w as usize,i/w as usize); pixel.copy_from_slice(&[(x*7%256) as u8,(y*5%256) as u8,((x+y)%256) as u8,255]); }
         let all=RECT { left:0,top:0,right:w,bottom:h };
-        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(260,200),anchor:None,result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false),magnifier:CaptureVisibility::Always,guides:CaptureVisibility::Off,selection_color:selection_tint(CaptureSelectionColor::Blue, None, None),show_dimensions:true,lens:Lens::new(MagnifierSize::Medium, MagnifierShape::Round, None),ctrl_held:false};
+        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(260,200),anchor:None,result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false),magnifier:CaptureVisibility::Always,guides:CaptureVisibility::Off,selection_color:selection_tint(CaptureSelectionColor::Blue, None, None),show_dimensions:true,lens:Lens::new(MagnifierSize::Medium, MagnifierShape::Round, None),lens_raster:RefCell::new(None),ctrl_held:false};
         let anchor=Some((260,200));
         // Hover, press, grow in each direction, cross the anchor, hug every screen edge, shrink to a sliver, jump.
         let steps=[((265,204),None),((260,200),anchor),((300,250),anchor),((420,330),anchor),((419,331),anchor),((200,120),anchor),((5,3),anchor),((0,399),anchor),
