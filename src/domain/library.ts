@@ -24,6 +24,8 @@ export interface Category {
   clipOrder: string[];
 }
 
+export type CaptureVisibility = 'always' | 'holdCtrl' | 'off';
+
 export interface Settings {
   shortcut: string;
   captureShortcut?: string | null;
@@ -35,6 +37,12 @@ export interface Settings {
   editAfterCapture?: boolean;
   // The Windows app sends null until the user has chosen; null means the default.
   captureBehavior?: 'copy' | 'edit' | 'choose' | null;
+  captureMagnifier?: CaptureVisibility;
+  captureGuides?: CaptureVisibility | null;
+  captureSelectionColor?: 'blue' | 'green' | 'orange' | 'purple' | 'custom';
+  captureCustomColor?: string | null;
+  magnifierSize?: 'small' | 'medium' | 'large';
+  magnifierShape?: 'round' | 'roundedRectangle';
   language?: 'en' | 'sv';
   winV?: boolean;
   excludedPrograms?: string[];
@@ -131,6 +139,12 @@ export function validateSettings(settings: Settings): Settings {
   if (settings.panelClick !== undefined && !['single', 'double'].includes(settings.panelClick)) throw new Error('Invalid quick panel click setting.');
   if (settings.panelTrash !== undefined && !['always', 'hover', 'off'].includes(settings.panelTrash)) throw new Error('Invalid quick panel trash button setting.');
   if (settings.captureBehavior != null && !['copy', 'edit', 'choose'].includes(settings.captureBehavior)) throw new Error('Invalid action after screenshot.');
+  if (settings.captureMagnifier !== undefined && !['always', 'holdCtrl', 'off'].includes(settings.captureMagnifier)) throw new Error('Invalid screenshot magnifier mode.');
+  if (settings.captureGuides != null && !['always', 'holdCtrl', 'off'].includes(settings.captureGuides)) throw new Error('Invalid screenshot guide mode.');
+  if (settings.captureSelectionColor !== undefined && !['blue', 'green', 'orange', 'purple', 'custom'].includes(settings.captureSelectionColor)) throw new Error('Invalid screenshot selection color.');
+  if (settings.captureCustomColor != null && !/^#[\da-f]{6}$/i.test(settings.captureCustomColor)) throw new Error('Invalid custom selection color.');
+  if (settings.magnifierSize !== undefined && !['small', 'medium', 'large'].includes(settings.magnifierSize)) throw new Error('Invalid magnifier size.');
+  if (settings.magnifierShape !== undefined && !['round', 'roundedRectangle'].includes(settings.magnifierShape)) throw new Error('Invalid magnifier shape.');
   if (settings.editAfterCapture !== undefined && typeof settings.editAfterCapture !== 'boolean') throw new Error('Invalid editor setting after screenshot.');
   if (settings.pasteDirectly !== undefined && typeof settings.pasteDirectly !== 'boolean') throw new Error('Invalid paste setting.');
   if (settings.checkUpdates !== undefined && typeof settings.checkUpdates !== 'boolean') throw new Error('Invalid update setting.');

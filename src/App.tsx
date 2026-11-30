@@ -4,10 +4,10 @@ import ActionMenu from './components/ActionMenu';
 import { reportFrontendReady } from './services/runtime';
 import { flushSync } from 'react-dom';
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowDownUp, ArrowUp, Check, ChevronsDownUp, ChevronsUpDown, Clipboard, Copy, Folder, LayoutGrid, MoreHorizontal, Pause, Play, Plus, Search, Settings2, Star, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowDownUp, ArrowUp, Check, ChevronsDownUp, ChevronsUpDown, Clipboard, Columns2, Copy, Folder, LayoutGrid, MoreHorizontal, Pause, Play, Plus, Search, Settings2, Star, Trash2, X } from 'lucide-react';
 import type { Action, Category, Clip, Library } from './domain/library';
 import { CATEGORY_COLORS, emptyLibrary, makeClip, normalizeShortcut, visibleClips } from './domain/library';
-import { changeView, copyClip, copyImageText, openEditor, saveClipImage, undoDelete, canUndoDelete, desktop, panelWindow, dispatch, hidePanel, dragPanel, resizePanel, loadLibrary, subscribeErrors, subscribeLibrary, subscribeView, subscribePanelMotion, finishHidePanel, showPanel, getUpdate, subscribeUpdate, installUpdate } from './services/runtime';
+import { changeView, copyClip, copyImageText, openEditor, saveClipImage, undoDelete, canUndoDelete, desktop, panelWindow, dispatch, hidePanel, dragPanel, resizePanel, loadLibrary, mergeClipImages, subscribeErrors, subscribeLibrary, subscribeView, subscribePanelMotion, finishHidePanel, showPanel, getUpdate, subscribeUpdate, installUpdate } from './services/runtime';
 import type { UpdateInfo } from './services/runtime';
 import { ClipContent, type ClipHandlers } from './components/ClipCard';
 const Settings = lazy(() => import('./components/Settings'));
@@ -81,6 +81,7 @@ export default function App() {
   const [sort, setSort] = useState<'newest' | 'oldest' | 'manual'>('newest');
   const [activeId, setActiveId] = useState<string | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [mergingImages, setMergingImages] = useState(false);
   const [addingCategory, setAddingCategory] = useState(false);
   const [composer, setComposer] = useState(false);
   const [newText, setNewText] = useState('');
@@ -373,6 +374,29 @@ export default function App() {
       if (added) { setChecked(new Set()); setActiveId(added.id); await reuse(added); }
     } catch (cause) { setNotice({ text: typeof cause === 'string' ? cause : (cause as Error).message, error: true }); }
   }
+  function imagePair(ids: string[]): [string, string] | null {
+    if (!desktop || ids.length !== 2) return null;
+    const [left, right] = ids;
+    return ids.every(id => library.clips.some(clip => clip.id === id && clip.kind === 'image')) ? [left, right] : null;
+  }
+  async function mergeImages(ids: [string, string]) {
+    if (mergingImages) return;
+    setMergingImages(true);
+    try {
+      const result = await mergeClipImages(ids);
+      update(result.library);
+      chooseFilter('all');
+      setQuery('');
+      setActiveId(result.id);
+      selectionAnchor.current = result.id;
+      const added = result.library.clips.find(clip => clip.id === result.id);
+      if (added && foldAll !== foldExceptions.has(dayKey(added.createdAt))) toggleDay(dayKey(added.createdAt));
+      listHandle.current?.scrollToIndex(0);
+      requestAnimationFrame(() => { if (!focusClip(result.id)) searchRef.current?.focus({ preventScroll: true }); });
+      setNotice({ text: t("Merged image saved to history."), error: false });
+    } catch (cause) { setNotice({ text: typeof cause === 'string' ? cause : (cause as Error).message, error: true }); }
+    finally { setMergingImages(false); }
+  }
   // Undo keeps a limited amount of image data, so a deletion with images does not promise it.
   function undoHint(ids: string[]) { const removed = new Set(ids); return library.clips.some(clip => removed.has(clip.id) && clip.kind === 'image') ? '' : t("You can undo with Ctrl+Z."); }
   async function remove(ids: string[], title = t('Delete {count} clips?', { count: ids.length }), description = '') {
@@ -513,6 +537,7 @@ export default function App() {
   const menuClip = contextMenu ? library.clips.find(clip => clip.id === contextMenu.id) : undefined;
   const menuCategory = categoryMenu ? library.categories.find(category => category.id === categoryMenu.id) : undefined;
   const menuIds = menuClip ? selectedIdsFor(menuClip.id) : [];
+  const menuImages = imagePair(menuIds);
   const previewClip = previewId ? library.clips.find(clip => clip.id === previewId) : undefined;
   useEffect(() => { if (previewId && !previewClip) setPreviewId(null); }, [previewId, previewClip]);
   const manualMove = view === 'library' && activeClip && category && sort === 'manual' && !query ? <>
@@ -520,6 +545,7 @@ export default function App() {
     <button className="icon-button" aria-label={t("Move later")} title={t("Move later")} disabled={clips.at(-1)?.id === activeId} onClick={() => void moveSelected(1)}><ArrowDown size={16} /></button>
   </> : undefined;
   const selection = checked.size > 1 ? [...checked] : null;
+  const selectedImages = selection && imagePair(selection);
   return <div className={`app-shell ${view === 'panel' ? 'panel-mode' : 'library-mode'}${!desktop ? ' browser-preview' : ''}`} onPointerDown={event => { if (view === 'panel' && !desktop && !quickPanelRef.current?.contains(event.target as Node)) void dismissPanel(); }}>
     {categoryMenu && menuCategory && <ActionMenu x={categoryMenu.x} y={categoryMenu.y} label={t("Category ") + menuCategory.name} onClose={() => setCategoryMenu(null)} items={[{ label: t("Rename"), onSelect: () => setRenamingCategory(menuCategory) }, { label: t("Delete category"), danger: true, onSelect: () => setPendingCategory(menuCategory) }]} />}
     {dayMenu && <ActionMenu x={dayMenu.x} y={dayMenu.y} label={dayMenu.day.label} onClose={() => setDayMenu(null)} items={[{ label: t("Delete day"), danger: true, onSelect: () => removeDay(dayMenu.day) }]} />}
@@ -527,7 +553,8 @@ export default function App() {
     {editingText && <EditTextDialog key={editingText.id} clip={editingText} onClose={closeTextEdit} onSave={async content => { update(await dispatch({ type: 'editClip', id: editingText.id, content })); }} />}
     {renamingCategory && <NameDialog heading={t("Rename category")} initial={renamingCategory.name} maxLength={40} onClose={() => setRenamingCategory(null)} onSave={async name => { update(await dispatch({ type: 'renameCategory', id: renamingCategory.id, name })); }} />}
     {pendingCategory && <ConfirmDialog title={t("Delete “") + pendingCategory.name + '”?'} description={library.settings.keepCategorized && library.settings.retentionDays !== null ? t("Clips without other categories will follow the history limit again and may be deleted at the next cleanup. Favorites are kept.") : t("Your clips will be kept.")} onClose={() => setPendingCategory(null)} onConfirm={() => act({ type: 'deleteCategory', id: pendingCategory.id })} />}
-    {contextMenu && menuClip && <ClipMenu key={menuClip.id} clip={menuClip} categories={library.categories} hasPins={menuIds.some(id => library.clips.find(clip => clip.id === id)?.categoryIds.length)} onUnpin={() => void clearCategories(menuIds)} categoryIds={library.categories.filter(category => menuIds.every(id => library.clips.find(clip => clip.id === id)?.categoryIds.includes(category.id))).map(category => category.id)} onCategory={(id, assigned) => void assignCategory(menuIds, id, assigned)} x={contextMenu.x} y={contextMenu.y} onClose={() => setContextMenu(null)} onCopy={() => void reuse(menuClip)} onCopyJoined={menuIds.length > 1 && joinable(menuIds).length ? () => void copyJoined(menuIds) : undefined} onRename={() => { setActiveId(menuClip.id); setRenamingId(menuClip.id); }} onEdit={() => { setActiveId(menuClip.id); edit(menuClip.id); }} onCopyText={desktop ? () => void copyText(menuClip) : undefined} onPreview={view === 'panel' ? () => { setActiveId(menuClip.id); setPreviewId(menuClip.id); } : undefined} onSaveAs={() => { void saveClipImage(menuClip).then(path => { if (path && !panelWindow) setNotice({ text: t("Saved as {name}", { name: path.split(/[\\/]/).pop() ?? path }), error: false }); }, cause => setNotice({ text: String(cause), error: true })); }} favoriteLabel={menuIds.length > 1 ? t("Favorite selected clips") : undefined} deleteLabel={menuIds.length > 1 ? t("Delete selected clips") : undefined} onFavorite={() => { if (menuIds.length > 1) { for (const id of menuIds) void act({ type: 'favorite', id, value: true }); } else void act({ type: 'favorite', id: menuClip.id, value: !menuClip.favorite }); }} onDelete={() => { if (menuIds.length > 1) void remove(menuIds); else void deleteSelected([menuClip.id]); }} />}
+    {contextMenu && menuClip && <ClipMenu key={menuClip.id} clip={menuClip} categories={library.categories} hasPins={menuIds.some(id => library.clips.find(clip => clip.id === id)?.categoryIds.length)} onUnpin={() => void clearCategories(menuIds)} categoryIds={library.categories.filter(category => menuIds.every(id => library.clips.find(clip => clip.id === id)?.categoryIds.includes(category.id))).map(category => category.id)} onCategory={(id, assigned) => void assignCategory(menuIds, id, assigned)} x={contextMenu.x} y={contextMenu.y} onClose={() => setContextMenu(null)} onCopy={() => void reuse(menuClip)} onMergeImages={menuImages && !mergingImages ? () => void mergeImages(menuImages) : undefined}
+      onCopyJoined={menuIds.length > 1 && joinable(menuIds).length ? () => void copyJoined(menuIds) : undefined} onRename={() => { setActiveId(menuClip.id); setRenamingId(menuClip.id); }} onEdit={() => { setActiveId(menuClip.id); edit(menuClip.id); }} onCopyText={desktop ? () => void copyText(menuClip) : undefined} onPreview={view === 'panel' ? () => { setActiveId(menuClip.id); setPreviewId(menuClip.id); } : undefined} onSaveAs={() => { void saveClipImage(menuClip).then(path => { if (path && !panelWindow) setNotice({ text: t("Saved as {name}", { name: path.split(/[\\/]/).pop() ?? path }), error: false }); }, cause => setNotice({ text: String(cause), error: true })); }} favoriteLabel={menuIds.length > 1 ? t("Favorite selected clips") : undefined} deleteLabel={menuIds.length > 1 ? t("Delete selected clips") : undefined} onFavorite={() => { if (menuIds.length > 1) { for (const id of menuIds) void act({ type: 'favorite', id, value: true }); } else void act({ type: 'favorite', id: menuClip.id, value: !menuClip.favorite }); }} onDelete={() => { if (menuIds.length > 1) void remove(menuIds); else void deleteSelected([menuClip.id]); }} />}
     {view === 'library' && previewClip && <PreviewDialog onClose={() => { const id = previewId; setPreviewId(null); requestAnimationFrame(() => { if (!focusClip(id)) quickPanelRef.current?.focus(); }); }}><ClipPreview clip={previewClip} categories={library.categories} handlers={handlers} onEdit={edit} actions={manualMove} /></PreviewDialog>}
     <div className="sr-only" role="status" aria-live="polite">{view === 'panel' && activeClip ? t('Selected clip: {title}. Press Enter to use it or Delete/Backspace to delete it.', { title: activeClip.title }) : ''}</div>
     {view === 'library' && <aside className="sidebar"><div className="brand"><img src="/clip.svg" width={30} height={30} alt="" /><span>Copyloom</span></div>
@@ -571,7 +598,9 @@ export default function App() {
             ? <section className="clip-preview selection-summary" aria-label={t('{count} clips selected', { count: selection.length })}>
               <h2>{t('{count} clips selected', { count: selection.length })}</h2>
               <div className="preview-actions">
-                <button className="primary-button" disabled={!joinable(selection).length} onClick={() => void copyJoined(selection)}><Copy size={15} />{t("Copy together")}</button>
+                {selectedImages
+                  ? <button className="primary-button" disabled={mergingImages} onClick={() => void mergeImages(selectedImages)}><Columns2 size={15} />{mergingImages ? t("Working…") : t("Merge side by side")}</button>
+                  : <button className="primary-button" disabled={!joinable(selection).length} onClick={() => void copyJoined(selection)}><Copy size={15} />{t("Copy together")}</button>}
                 <button className="subtle-button danger" onClick={() => void remove(selection)}><Trash2 size={15} />{t("Delete")}</button>
               </div>
             </section>

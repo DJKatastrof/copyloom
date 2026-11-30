@@ -4,9 +4,9 @@ import { createPortal } from 'react-dom';
 import { Check, ChevronRight } from 'lucide-react';
 import type { Category, Clip } from '../domain/library';
 
-type Props = { categories: Category[]; categoryIds: string[]; hasPins: boolean; onUnpin: () => void; onCategory: (id: string, assigned: boolean) => void; clip: Clip; x: number; y: number; onClose: () => void; onCopy: () => void; onRename: () => void; onFavorite: () => void; onDelete: () => void; onEdit?: () => void; onCopyText?: () => void; onPreview?: () => void; onSaveAs?: () => void; onCopyJoined?: () => void; favoriteLabel?: string; deleteLabel?: string };
+type Props = { categories: Category[]; categoryIds: string[]; hasPins: boolean; onUnpin: () => void; onCategory: (id: string, assigned: boolean) => void; clip: Clip; x: number; y: number; onClose: () => void; onCopy: () => void; onRename: () => void; onFavorite: () => void; onDelete: () => void; onEdit?: () => void; onCopyText?: () => void; onPreview?: () => void; onSaveAs?: () => void; onCopyJoined?: () => void; onMergeImages?: () => void; favoriteLabel?: string; deleteLabel?: string };
 
-export default function ClipMenu({ categories, categoryIds, hasPins, onUnpin, onCategory, clip, x, y, onClose, onCopy, onRename, onFavorite, onDelete, onEdit, onCopyText, onPreview, onSaveAs, onCopyJoined, favoriteLabel, deleteLabel }: Props) {
+export default function ClipMenu({ categories, categoryIds, hasPins, onUnpin, onCategory, clip, x, y, onClose, onCopy, onRename, onFavorite, onDelete, onEdit, onCopyText, onPreview, onSaveAs, onCopyJoined, onMergeImages, favoriteLabel, deleteLabel }: Props) {
   const [pinOpen, setPinOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
   const submenu = useRef<HTMLDivElement>(null);
@@ -62,6 +62,7 @@ export default function ClipMenu({ categories, categoryIds, hasPins, onUnpin, on
     <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onCopy)}>{t("Copy")}</button>
     {onPreview && <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onPreview)}>{t("Preview")}</button>}
     {onCopyJoined && <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onCopyJoined)}>{t("Copy selected together")}</button>}
+    {onMergeImages && <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onMergeImages)}>{t("Merge side by side")}</button>}
     {clip.kind === 'image' && onCopyText && <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onCopyText)}>{t("Copy text from image")}</button>}
     {onEdit && <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onEdit)}>{t("Edit")}</button>}
     {clip.kind === 'image' && onSaveAs && <button role="menuitem" onMouseEnter={() => setPinOpen(false)} onClick={() => run(onSaveAs)}>{t("Save as…")}</button>}

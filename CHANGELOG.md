@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.42 – 2026-11-30
+
+- **Merge images side by side:** select two images in the library or quick panel and choose *Merge side by side*. The first image you select goes on the left. The result is saved as a new image in history, and both originals stay in place.
+- **Screenshot magnifier and guide lines:** under Settings → Screenshot, set each to *Always show*, *While holding Ctrl*, or *Off*. The magnifier sits closer to the pointer and has three sizes and two shapes, round and rounded rectangle. The one-pixel guide lines and the magnifier center on the same pixel as the pointer.
+- **Screenshot selection:** choose a preset or pick your own tint under *Selection color*. The selection border is gone, and the dimensions use lighter-weight text on compact dark backgrounds.
+
 ## 0.1.41 – 2026-11-12
 
 - **Win+Shift+S for screenshots:** click the shortcut box under Settings → Screenshot and press Win+Shift+S. Copyloom takes only that exact combination; Win+S for Windows search and Win+V keep working. No registry change and no File Explorer restart. Choose another shortcut or turn it off, and Windows gets its snipping shortcut back at once.

@@ -785,6 +785,37 @@ async fn load_media(app: tauri::AppHandle, id: String, kind: String, original: O
     }).await.map_err(|_| lock_error())?
 }
 
+#[derive(serde::Serialize)]
+struct MergedImages {
+    id: String,
+    update: LibraryUpdate,
+}
+
+#[tauri::command]
+async fn merge_clip_images(app: tauri::AppHandle, ids: [String; 2]) -> Result<MergedImages, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        let [left, right] = ids;
+        let (left_png, right_png, swedish) = {
+            let library = state.library.lock().map_err(|_| lock_error())?;
+            let is_image = |id: &str| library.clips.iter().any(|clip| clip.id == id && clip.kind == "image");
+            if left == right || !is_image(&left) || !is_image(&right) {
+                return Err("Select two images from your history.".into());
+            }
+            let storage = state.storage.lock().map_err(|_| lock_error())?;
+            let storage = storage.as_ref().ok_or("The database is not available.")?;
+            (storage.read_media(&left, false)?, storage.read_media(&right, false)?, library.settings.language == "sv")
+        };
+        let content = platform::merge_png_side_by_side(&left_png, &right_png)?;
+        let mut clip = library::Clip::captured(content);
+        clip.title = if swedish { "Sammanslagen bild" } else { "Merged image" }.into();
+        clip.custom_title = true;
+        let id = clip.id.clone();
+        let update = apply_core(&app, Action::AddClip { clip }, false)?;
+        Ok(MergedImages { id, update })
+    }).await.map_err(|_| lock_error())?
+}
+
 /// The list picture: sharp at 200 % in the quick panel's 108 px tall box, and whole, so the library's
 /// small thumbnail looks as before. At least 216 px tall or 560 px wide, never enlarged. JPEG, a few
 /// percent of a screenshot's size; images with transparency stay PNG.
@@ -1081,6 +1112,7 @@ pub fn run() {
             copy_clip,
             copy_image_text,
             load_media,
+            merge_clip_images,
             undo_delete,
             can_undo_delete,
             editor::open_editor,

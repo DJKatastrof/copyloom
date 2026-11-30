@@ -78,6 +78,11 @@ export async function copyImageText(id: string): Promise<void> {
   if (desktop) await invoke('copy_image_text', { id });
 }
 
+export async function mergeClipImages(ids: [string, string]): Promise<{ id: string; library: Library }> {
+  const result = await invoke<{ id: string; update: LibraryUpdate }>('merge_clip_images', { ids });
+  return { id: result.id, library: await receiveUpdate(result.update) };
+}
+
 export async function hidePanel(): Promise<void> {
   if (desktop) await invoke('hide_panel');
 }

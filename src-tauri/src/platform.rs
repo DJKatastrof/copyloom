@@ -79,6 +79,23 @@ pub fn decode_clip_image(bytes:&[u8]) -> Result<image::RgbaImage,String> {
     Ok(decoded.to_rgba8())
 }
 
+pub fn merge_png_side_by_side(left: &[u8], right: &[u8]) -> Result<String, String> {
+    let dimensions = |png: &[u8]| image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png)
+        .into_dimensions().map_err(|_| "Couldn't read the image.");
+    let (left_width, left_height) = dimensions(left)?;
+    let (right_width, right_height) = dimensions(right)?;
+    let large = "The merged image is too large (64 megapixels at most).";
+    let width = left_width.checked_add(right_width).ok_or(large)?;
+    let height = left_height.max(right_height);
+    if u64::from(width) * u64::from(height) > (MAX_IMAGE_RGBA_BYTES / 4) as u64 {
+        return Err(large.into());
+    }
+    let mut result = image::RgbaImage::new(width, height);
+    image::imageops::replace(&mut result, &decode_clip_image(left)?, 0, 0);
+    image::imageops::replace(&mut result, &decode_clip_image(right)?, i64::from(left_width), 0);
+    encode_clipboard_image(&ImageData { width: width as usize, height: height as usize, bytes: std::borrow::Cow::Owned(result.into_raw()) })
+}
+
 pub fn write_clipboard(clip: &Clip) -> Result<(), String> {
     #[cfg(windows)]
     if let Some(html) = &clip.html { return windows::write_html(html, &clip.content); }
@@ -817,6 +834,24 @@ pub mod windows {
         let ihdr_crc=crc(&huge[12..29]); huge[29..33].copy_from_slice(&ihdr_crc.to_be_bytes());
         assert_eq!(image::ImageReader::with_format(Cursor::new(&huge),image::ImageFormat::Png).into_dimensions().unwrap(),(16384,16384));
         assert!(png_content(&huge).is_err());
+    }
+    #[test]
+    fn merged_images_keep_order_size_and_transparency() {
+        let red = [220, 30, 30, 255];
+        let blue = [40, 60, 200, 128];
+        let png = |width, height, color: [u8; 4]| encode_png(&ImageData {
+            width, height, bytes: Cow::Owned(color.repeat(width * height)),
+        }).unwrap();
+        let left = png(2, 1, red);
+        let right = png(1, 3, blue);
+        let merged = merge_png_side_by_side(&left, &right).unwrap();
+        let bytes = STANDARD.decode(merged.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let image = decode_clip_image(&bytes).unwrap();
+        assert_eq!(image.dimensions(), (3, 3));
+        assert_eq!(image.get_pixel(1, 0).0, red);
+        assert_eq!(image.get_pixel(2, 2).0, blue);
+        assert_eq!(image.get_pixel(1, 1).0, [0; 4]);
+        assert!(merge_png_side_by_side(&left, b"invalid png").is_err());
     }
     #[cfg(windows)] #[test] fn clipboard_bitmap_is_bottom_up_bgra_with_alpha() {
         let rgba=[1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16]; // 2 x 2, top row first

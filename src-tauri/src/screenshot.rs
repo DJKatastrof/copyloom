@@ -1,8 +1,9 @@
 //! Frozen, physical-pixel desktop selection. Allocates only while capturing.
 use std::{ptr::null_mut, sync::atomic::{AtomicBool, AtomicU32, Ordering}};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{WindowsAndMessaging::*, Input::KeyboardAndMouse::{SetCapture, ReleaseCapture, SetFocus}, HiDpi::*}};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{WindowsAndMessaging::*, Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, SetCapture, ReleaseCapture, SetFocus, VK_CONTROL}, HiDpi::*}};
 use tauri::{Emitter, Manager};
 use windows_sys::Win32::UI::Controls::{MEASUREITEMSTRUCT, DRAWITEMSTRUCT, ODT_MENU, ODS_SELECTED};
+use crate::library::{parse_capture_color, CaptureSelectionColor, CaptureVisibility, MagnifierShape, MagnifierSize};
 const CANCEL_CAPTURE:u32=WM_APP+44;
 static CANCEL:AtomicBool=AtomicBool::new(false);
 static THREAD:AtomicU32=AtomicU32::new(0);
@@ -45,12 +46,75 @@ struct Overlay {
     w: i32, h: i32, desktop: Surface, back: Surface,
     closing: bool, restore_focus: bool, cursor: (i32,i32), anchor: Option<(i32,i32)>, result: Option<RECT>,
     choose: bool, choosing: bool, swedish: bool, dark: bool, menu_scale: f64, action: Option<bool>,
+    magnifier: CaptureVisibility,
+    guides: CaptureVisibility,
+    selection_color: [u16; 3],
+    lens: Lens,
+    ctrl_held: bool,
+}
+impl Overlay {
+    fn pointer(&self) -> Pointer {
+        let visible = |mode| mode == CaptureVisibility::Always || (mode == CaptureVisibility::HoldCtrl && self.ctrl_held);
+        Pointer {
+            cursor: self.cursor,
+            anchor: self.anchor,
+            lens: visible(self.magnifier).then_some(self.lens),
+            guides: visible(self.guides),
+        }
+    }
+
+    fn uses_ctrl(&self) -> bool {
+        self.magnifier == CaptureVisibility::HoldCtrl || self.guides == CaptureVisibility::HoldCtrl
+    }
+}
+fn selection_tint(color: CaptureSelectionColor, custom: Option<&str>) -> [u16; 3] {
+    let [red, green, blue] = match color {
+        CaptureSelectionColor::Blue => [0, 169, 230],
+        CaptureSelectionColor::Green => [82, 204, 100],
+        CaptureSelectionColor::Orange => [244, 155, 72],
+        CaptureSelectionColor::Purple => [164, 128, 231],
+        CaptureSelectionColor::Custom => custom.and_then(parse_capture_color).unwrap_or([0, 169, 230]),
+    };
+    [blue.into(), green.into(), red.into()]
 }
 /// Selection tint in place: 12 % accent over the original BGRA pixels.
-fn tint(pixels:&mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) { pixel[0]=((pixel[0] as u16*88+230*12)/100) as u8; pixel[1]=((pixel[1] as u16*88+169*12)/100) as u8; pixel[2]=(pixel[2] as u16*88/100) as u8; pixel[3]=255; }
+fn tint(pixels: &mut [u8], [blue, green, red]: [u16; 3]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[0] = ((pixel[0] as u16 * 88 + blue * 12) / 100) as u8;
+        pixel[1] = ((pixel[1] as u16 * 88 + green * 12) / 100) as u8;
+        pixel[2] = ((pixel[2] as u16 * 88 + red * 12) / 100) as u8;
+        pixel[3] = 255;
+    }
 }
-const MAGNIFIER:i32=240;
+const MAGNIFIER_ZOOM: i32 = 6;
+const MAGNIFIER_CORNER: i32 = 20;
+const POINTER_RADIUS: i32 = 8;
+
+#[derive(Clone, Copy)]
+struct Lens {
+    source_width: i32,
+    source_height: i32,
+    shape: MagnifierShape,
+}
+impl Lens {
+    fn new(size: MagnifierSize, shape: MagnifierShape) -> Self {
+        // With an odd sample size the selected pixel sits in the middle of the lens.
+        let source_height = match size { MagnifierSize::Small => 25, MagnifierSize::Medium => 31, MagnifierSize::Large => 41 };
+        let source_width = match shape { MagnifierShape::Round => source_height, MagnifierShape::RoundedRectangle => (source_height * 6 / 5) | 1 };
+        Self { source_width, source_height, shape }
+    }
+
+    fn rect(self, (x, y): (i32, i32), w: i32, h: i32) -> RECT {
+        let place = |point: i32, extent: i32, length: i32| {
+            const GAP: i32 = 12;
+            let start = if point + GAP + length <= extent { point + GAP } else { point - GAP - length };
+            start.clamp(0, (extent - length).max(0))
+        };
+        let (width, height) = (self.source_width * MAGNIFIER_ZOOM, self.source_height * MAGNIFIER_ZOOM);
+        let (left, top) = (place(x, w, width), place(y, h, height));
+        RECT { left, top, right: left + width, bottom: top + height }
+    }
+}
 fn intersect(a:RECT,b:RECT)->Option<RECT> {
     let rect=RECT { left:a.left.max(b.left),top:a.top.max(b.top),right:a.right.min(b.right),bottom:a.bottom.min(b.bottom) };
     (rect.right>rect.left && rect.bottom>rect.top).then_some(rect)
@@ -62,23 +126,39 @@ fn subtract(a:RECT,b:RECT)->Vec<RECT> {
      RECT { left:a.left,top:i.top,right:i.left,bottom:i.bottom }, RECT { left:i.right,top:i.top,right:a.right,bottom:i.bottom }]
         .into_iter().filter(|r|r.right>r.left && r.bottom>r.top).collect()
 }
-type Pointer=((i32,i32),Option<(i32,i32)>);
-/// What `render` draws over the (tinted) desktop for one pointer state: magnifier, selection border and labels.
-fn decorations(w:i32,h:i32,(cursor,anchor):Pointer)->Vec<RECT> {
-    let (x,y)=(cursor.0.clamp(0,w-1),cursor.1.clamp(0,h-1));
-    let (left,top)=magnifier_position((x,y),w,h);
-    let mut parts=vec![RECT { left:left-4,top:top-4,right:left+MAGNIFIER+4,bottom:top+MAGNIFIER+4 }];
-    if let Some(s)=anchor.and_then(|a|selection(a,cursor,w,h)) {
-        parts.extend([RECT { left:s.left-3,top:s.top-3,right:s.right+3,bottom:s.top+3 }, RECT { left:s.left-3,top:s.bottom-3,right:s.right+3,bottom:s.bottom+3 },
-            RECT { left:s.left-3,top:s.top-3,right:s.left+3,bottom:s.bottom+3 }, RECT { left:s.right-3,top:s.top-3,right:s.right+3,bottom:s.bottom+3 }]);
+#[derive(Clone, Copy)]
+struct Pointer {
+    cursor: (i32, i32),
+    anchor: Option<(i32, i32)>,
+    lens: Option<Lens>,
+    guides: bool,
+}
+impl Pointer {
+    fn clamped_cursor(self, w: i32, h: i32) -> (i32, i32) {
+        (self.cursor.0.clamp(0, w - 1), self.cursor.1.clamp(0, h - 1))
+    }
+
+    fn selection(self, w: i32, h: i32) -> Option<RECT> {
+        self.anchor.and_then(|a| selection(a, self.cursor, w, h))
+    }
+}
+/// Overlays drawn on the desktop and selection tint for one pointer state.
+fn decorations(w:i32,h:i32,pointer:Pointer)->Vec<RECT> {
+    let cursor = pointer.clamped_cursor(w, h);
+    let mut parts = vec![pointer_bounds(cursor)];
+    if let Some(lens) = pointer.lens {
+        parts.push(magnifier_bounds(lens.rect(cursor, w, h)));
+    }
+    if pointer.guides {
+        parts.extend(guide_lines(cursor, w, h));
+    }
+    if let Some(s)=pointer.selection(w,h) {
         parts.extend(label_boxes(s));
     }
     parts
 }
-/// 2 px selection border centered on the edges.
-fn border(s:RECT)->[RECT;4] {
-    [RECT { left:s.left-1,top:s.top-1,right:s.right+1,bottom:s.top+1 }, RECT { left:s.left-1,top:s.bottom-1,right:s.right+1,bottom:s.bottom+1 },
-     RECT { left:s.left-1,top:s.top-1,right:s.left+1,bottom:s.bottom+1 }, RECT { left:s.right-1,top:s.top-1,right:s.right+1,bottom:s.bottom+1 }]
+fn pointer_bounds((x, y): (i32, i32)) -> RECT {
+    RECT { left: x - POINTER_RADIUS, top: y - POINTER_RADIUS, right: x + POINTER_RADIUS + 1, bottom: y + POINTER_RADIUS + 1 }
 }
 /// Merges rectangles whose bounding box adds little area, so overlapping magnifier bands paint once.
 fn coalesce(mut rects:Vec<RECT>)->Vec<RECT> {
@@ -100,8 +180,7 @@ fn label_boxes(s:RECT)->[RECT;2] {
 /// Areas whose pixels can differ between two pointer states. A drag repaints edges, not the whole selection.
 fn damage(w:i32,h:i32,before:Pointer,after:Pointer)->Vec<RECT> {
     let mut rects=decorations(w,h,before); rects.extend(decorations(w,h,after));
-    let selected=|(cursor,anchor):Pointer|anchor.and_then(|a|selection(a,cursor,w,h));
-    match (selected(before),selected(after)) {
+    match (before.selection(w,h),after.selection(w,h)) {
         (Some(a),Some(b)) => { rects.extend(subtract(a,b)); rects.extend(subtract(b,a)); }
         (Some(s),None)|(None,Some(s)) => rects.push(s),
         (None,None) => {}
@@ -109,29 +188,65 @@ fn damage(w:i32,h:i32,before:Pointer,after:Pointer)->Vec<RECT> {
     let screen=RECT { left:0,top:0,right:w,bottom:h };
     rects.into_iter().filter_map(|rect|intersect(rect,screen)).collect()
 }
-fn magnifier_position((x,y):(i32,i32),w:i32,h:i32)->(i32,i32) {
-    let z=MAGNIFIER;
-    let left=if x+z-18<w { x-26 } else { x-z+26 };
-    let top=if y+z-18<h { y-26 } else { y-z+26 };
-    (left.clamp(0,(w-z).max(0)),top.clamp(0,(h-z).max(0)))
+fn magnifier_bounds(rect: RECT) -> RECT {
+    RECT { left: rect.left - 4, top: rect.top - 4, right: rect.right + 4, bottom: rect.bottom + 4 }
+}
+fn cross_lines((x, y): (i32, i32), bounds: RECT) -> [RECT; 2] {
+    [RECT { left: x - 1, right: x + 2, ..bounds }, RECT { top: y - 1, bottom: y + 2, ..bounds }]
+}
+fn guide_lines((x, y): (i32, i32), w: i32, h: i32) -> [RECT; 2] {
+    [RECT { left: x, top: 0, right: x + 1, bottom: h }, RECT { left: 0, top: y, right: w, bottom: y + 1 }]
+}
+unsafe fn draw_guides(state: &Overlay, cursor: (i32, i32), clip: RECT) {
+    let guides = guide_lines(cursor, state.w, state.h);
+    let mut visible = guides.into_iter().filter_map(|guide| intersect(clip, guide)).peekable();
+    if visible.peek().is_none() { return; }
+    GdiFlush();
+    let desktop = state.desktop.pixels();
+    let back = std::slice::from_raw_parts_mut(state.back.bits, state.back.len);
+    for line in visible {
+        for y in line.top as usize..line.bottom as usize {
+            for x in line.left as usize..line.right as usize {
+                let offset = (y * state.w as usize + x) * 4;
+                let luminance = u32::from(desktop[offset + 2]) * 54 + u32::from(desktop[offset + 1]) * 183 + u32::from(desktop[offset]) * 19;
+                let shade = if luminance < 128 * 256 { 225 } else { 40 };
+                back[offset..offset + 4].copy_from_slice(&[shade, shade, shade, 255]);
+            }
+        }
+    }
+}
+unsafe fn draw_cross(dc: HDC, [vertical, horizontal]: [RECT; 2], outline: u32, center: u32) {
+    let outer = CreateSolidBrush(outline);
+    let inner = CreateSolidBrush(center);
+    for line in [vertical, horizontal] { FillRect(dc, &line, outer); }
+    FillRect(dc, &RECT { left: vertical.left + 1, right: vertical.right - 1, ..vertical }, inner);
+    FillRect(dc, &RECT { top: horizontal.top + 1, bottom: horizontal.bottom - 1, ..horizontal }, inner);
+    DeleteObject(outer);
+    DeleteObject(inner);
 }
 unsafe fn draw_measurements(dc:HDC,rect:RECT,w:i32,h:i32) {
     let saved=SaveDC(dc);
     let name:Vec<u16>="Segoe UI\0".encode_utf16().collect();
-    let font=CreateFontW(-14,0,0,0,600,0,0,0,DEFAULT_CHARSET as u32,0,0,ANTIALIASED_QUALITY as u32,0,name.as_ptr());
-    SelectObject(dc,font); SetBkColor(dc,0x00ffffff); SetTextColor(dc,0x00807900);
+    let font=CreateFontW(-14,0,0,0,500,0,0,0,DEFAULT_CHARSET as u32,0,0,ANTIALIASED_QUALITY as u32,0,name.as_ptr());
+    let background = CreateSolidBrush(0x00312628);
+    SelectObject(dc,font); SelectObject(dc,background); SelectObject(dc,GetStockObject(NULL_PEN));
+    SetBkMode(dc, TRANSPARENT as i32); SetTextColor(dc,0x00f7eef1);
+    let badge = |x, y, size: SIZE, digits: &[u16]| {
+        RoundRect(dc, x - 4, y - 2, x + size.cx + 4, y + size.cy + 2, 6, 6);
+        TextOutW(dc, x, y, digits.as_ptr(), digits.len() as i32);
+    };
     let width:Vec<u16>=(rect.right-rect.left).to_string().encode_utf16().collect();
     let height:Vec<u16>=(rect.bottom-rect.top).to_string().encode_utf16().collect();
     let mut size:SIZE=std::mem::zeroed();
     GetTextExtentPoint32W(dc,width.as_ptr(),width.len() as i32,&mut size);
-    let tx=((rect.left+rect.right-size.cx)/2).clamp(0,(w-size.cx).max(0));
+    let tx=((rect.left+rect.right-size.cx)/2).clamp(4,(w-size.cx-4).max(4));
     let ty=if rect.top>=size.cy+5 { rect.top-size.cy-5 } else { rect.top+5 };
-    TextOutW(dc,tx,ty,width.as_ptr(),width.len() as i32);
+    badge(tx,ty,size,&width);
     GetTextExtentPoint32W(dc,height.as_ptr(),height.len() as i32,&mut size);
-    let tx=if rect.left>=size.cx+5 { rect.left-size.cx-5 } else { rect.left+5 };
-    let ty=((rect.top+rect.bottom-size.cy)/2).clamp(0,(h-size.cy).max(0));
-    TextOutW(dc,tx,ty,height.as_ptr(),height.len() as i32);
-    RestoreDC(dc,saved); DeleteObject(font);
+    let tx=(if rect.left>=size.cx+8 { rect.left-size.cx-8 } else { rect.left+6 }).clamp(4,(w-size.cx-4).max(4));
+    let ty=((rect.top+rect.bottom-size.cy)/2).clamp(2,(h-size.cy-2).max(2));
+    badge(tx,ty,size,&height);
+    RestoreDC(dc,saved); DeleteObject(background); DeleteObject(font);
 }
 /// Repaints only `clip`; every pixel outside it is left untouched in both the back buffer and `dc`.
 unsafe fn render(state: &Overlay, dc: HDC, clip: RECT) {
@@ -143,51 +258,85 @@ unsafe fn render(state: &Overlay, dc: HDC, clip: RECT) {
         if let Some(area)=intersect(rect,clip) {
             GdiFlush(); // The blit must land before the tint edits DIB memory directly.
             let stride=state.w as usize*4; let pixels=std::slice::from_raw_parts_mut(state.back.bits,state.back.len);
-            for row in area.top as usize..area.bottom as usize { tint(&mut pixels[row*stride+area.left as usize*4..row*stride+area.right as usize*4]); }
+            for row in area.top as usize..area.bottom as usize { tint(&mut pixels[row*stride+area.left as usize*4..row*stride+area.right as usize*4], state.selection_color); }
         }
-        // Filled edges instead of a wide pen: GDI widens a pen outline for the whole rectangle before clipping.
-        let brush=CreateSolidBrush(0x00e6a900);
-        for edge in border(rect) { FillRect(back,&edge,brush); }
-        DeleteObject(brush);
     }
     if state.choosing {
         BitBlt(dc,clip.left,clip.top,cw,ch,back,clip.left,clip.top,SRCCOPY);
         RestoreDC(back,outer); return;
     }
-    let (x,y)=(state.cursor.0.clamp(0,state.w-1),state.cursor.1.clamp(0,state.h-1));
-    let z=MAGNIFIER; let source=40; let zoom=6;
-    let (left,top)=magnifier_position((x,y),state.w,state.h);
-    let sx=(x-source/2).clamp(0,(state.w-source).max(0)); let sy=(y-source/2).clamp(0,(state.h-source).max(0));
-    if intersect(clip,RECT { left:left-4,top:top-4,right:left+z+4,bottom:top+z+4 }).is_some() {
+    let pointer = state.pointer();
+    let (x, y) = pointer.clamped_cursor(state.w, state.h);
+    if pointer.guides {
+        draw_guides(state, (x, y), clip);
+    }
+    if let Some((lens, rect)) = pointer.lens.map(|lens| (lens, lens.rect((x, y), state.w, state.h)))
+        .filter(|(_, rect)| intersect(clip, magnifier_bounds(*rect)).is_some())
+    {
+        let RECT { left, top, right, bottom } = rect;
+        let (source_width, source_height) = (lens.source_width, lens.source_height);
+        let sx = x - source_width / 2;
+        let sy = y - source_height / 2;
         let saved=SaveDC(back);
-        let circle=CreateEllipticRgn(left,top,left+z,top+z); ExtSelectClipRgn(back,circle,RGN_AND); DeleteObject(circle);
+        let mask = match lens.shape {
+            MagnifierShape::Round => CreateEllipticRgn(left, top, right, bottom),
+            MagnifierShape::RoundedRectangle => CreateRoundRectRgn(left, top, right, bottom, MAGNIFIER_CORNER, MAGNIFIER_CORNER),
+        };
+        ExtSelectClipRgn(back,mask,RGN_AND); DeleteObject(mask);
+        let sample = RECT { left: sx, top: sy, right: sx + source_width, bottom: sy + source_height };
+        let screen = RECT { left: 0, top: 0, right: state.w, bottom: state.h };
+        let sample_on_screen = intersect(sample, screen).expect("the pointer is on the virtual screen");
+        let sw = sample_on_screen.right - sample_on_screen.left;
+        let sh = sample_on_screen.bottom - sample_on_screen.top;
+        if sw != source_width || sh != source_height {
+            let brush = CreateSolidBrush(0x00312628);
+            FillRect(back, &rect, brush);
+            DeleteObject(brush);
+        }
         SetStretchBltMode(back,COLORONCOLOR);
-        StretchBlt(back,left,top,z,z,state.desktop.dc,sx,sy,source,source,SRCCOPY);
-        let cx=left+(x-sx)*zoom+zoom/2; let cy=top+(y-sy)*zoom+zoom/2;
+        let zoom = MAGNIFIER_ZOOM;
+        let dx = left + (sample_on_screen.left - sx) * zoom;
+        let dy = top + (sample_on_screen.top - sy) * zoom;
+        StretchBlt(back, dx, dy, sw * zoom, sh * zoom, state.desktop.dc, sample_on_screen.left, sample_on_screen.top, sw, sh, SRCCOPY);
+        let cx = (left + right) / 2;
+        let cy = (top + bottom) / 2;
         // White outline and black center remain visible over every desktop color.
         for (width,color) in [(9,0x00ffffff),(5,0x00000000)] {
             let pen=CreatePen(PS_SOLID,width,color); let previous=SelectObject(back,pen);
             MoveToEx(back,left,cy,null_mut()); LineTo(back,cx-12,cy);
-            MoveToEx(back,cx+12,cy,null_mut()); LineTo(back,left+z,cy);
+            MoveToEx(back,cx+12,cy,null_mut()); LineTo(back,right,cy);
             MoveToEx(back,cx,top,null_mut()); LineTo(back,cx,cy-12);
-            MoveToEx(back,cx,cy+12,null_mut()); LineTo(back,cx,top+z);
+            MoveToEx(back,cx,cy+12,null_mut()); LineTo(back,cx,bottom);
             SelectObject(back,previous); DeleteObject(pen);
         }
         RestoreDC(back,saved);
         let pen=CreatePen(PS_SOLID,2,0x00ffffff); let previous=SelectObject(back,pen);
-        let brush=SelectObject(back,GetStockObject(NULL_BRUSH)); Ellipse(back,left,top,left+z,top+z);
+        let brush=SelectObject(back,GetStockObject(NULL_BRUSH));
+        match lens.shape {
+            MagnifierShape::Round => Ellipse(back, left, top, right, bottom),
+            MagnifierShape::RoundedRectangle => RoundRect(back, left, top, right, bottom, MAGNIFIER_CORNER, MAGNIFIER_CORNER),
+        };
         SelectObject(back,brush); SelectObject(back,previous); DeleteObject(pen);
     }
     if let Some(rect)=state.anchor.and_then(|a|selection(a,state.cursor,state.w,state.h)) {
         if label_boxes(rect).into_iter().any(|label|intersect(label,clip).is_some()) { draw_measurements(back,rect,state.w,state.h); }
     }
+    let cursor_rect = pointer_bounds((x, y));
+    if intersect(clip, cursor_rect).is_some() {
+        draw_cross(back, cross_lines((x, y), cursor_rect), 0x00ffffff, 0x00000000);
+    }
     RestoreDC(back,outer);
     if dc!=back { BitBlt(dc,clip.left,clip.top,cw,ch,back,clip.left,clip.top,SRCCOPY); }
 }
 /// Moves the pointer state and invalidates only the pixels that change.
+unsafe fn invalidate_pointer(hwnd: HWND, state: &Overlay, before: Pointer) {
+    for rect in damage(state.w, state.h, before, state.pointer()) { InvalidateRect(hwnd, &rect, 0); }
+}
 unsafe fn update(hwnd:HWND,state:&mut Overlay,cursor:(i32,i32),anchor:Option<(i32,i32)>) {
-    let before=(state.cursor,state.anchor); state.cursor=cursor; state.anchor=anchor;
-    for rect in damage(state.w,state.h,before,(cursor,anchor)) { InvalidateRect(hwnd,&rect,0); }
+    let before = state.pointer();
+    state.cursor = cursor;
+    state.anchor = anchor;
+    invalidate_pointer(hwnd, state, before);
 }
 /// The pending update region as separate rectangles; its bounding box would span both sides of a drag.
 unsafe fn update_rects(hwnd:HWND)->Vec<RECT> {
@@ -227,6 +376,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message:u32, wp:usize, lp:isize)
             keys.iter().position(|candidate| *candidate==key).map(|index| ((MNC_EXECUTE as isize)<<16) | index as isize).unwrap_or(0)
         },
         WM_ERASEBKGND => 1,
+        WM_SETCURSOR if !(*ptr).choosing && (lp as u16) == HTCLIENT as u16 => { SetCursor(null_mut()); 1 },
         WM_PAINT => {
             let rects=update_rects(hwnd); let mut paint: PAINTSTRUCT=std::mem::zeroed(); let dc=BeginPaint(hwnd,&mut paint);
             if rects.is_empty() { render(&*ptr,dc,paint.rcPaint); } else { for rect in coalesce(rects) { render(&*ptr,dc,rect); } }
@@ -236,24 +386,38 @@ unsafe extern "system" fn procedure(hwnd: HWND, message:u32, wp:usize, lp:isize)
         WM_LBUTTONDOWN => { if !(*ptr).choosing { let p=point(); update(hwnd,&mut *ptr,p,Some(p)); SetCapture(hwnd); } 0 },
         WM_LBUTTONUP => {
             if (*ptr).choosing { return 0; }
-            (*ptr).cursor=point(); (*ptr).result=(*ptr).anchor.and_then(|a|selection(a,(*ptr).cursor,(*ptr).w,(*ptr).h));
+            let before = (*ptr).pointer();
+            (*ptr).cursor=point(); (*ptr).result=(*ptr).pointer().selection((*ptr).w,(*ptr).h);
             let selected=(*ptr).result.is_some(); ReleaseCapture();
             if selected {
                 if (*ptr).choose {
                     (*ptr).choosing=true;
+                    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
                     InvalidateRect(hwnd,std::ptr::null(),0); UpdateWindow(hwnd);
                     (*ptr).action=choose_action(hwnd,(*ptr).cursor,&mut *ptr);
                     if CANCEL.load(Ordering::SeqCst) { (*ptr).result=None; }
                 }
                 (*ptr).closing=true; DestroyWindow(hwnd);
-            } else { (*ptr).anchor=None; }
+            } else { (*ptr).anchor=None; invalidate_pointer(hwnd, &*ptr, before); }
             0
         },
         WM_TIMER if (*ptr).choosing && CANCEL.load(Ordering::SeqCst) => { EndMenu(); 0 },
         WM_KEYDOWN if wp==27 => { (*ptr).closing=true; DestroyWindow(hwnd); 0 },
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP if wp == VK_CONTROL as usize => {
+            let state = &mut *ptr;
+            if !state.choosing && state.uses_ctrl() {
+                let held = GetKeyState(VK_CONTROL as i32) < 0;
+                if state.ctrl_held != held {
+                    let before = state.pointer();
+                    state.ctrl_held = held;
+                    invalidate_pointer(hwnd, state, before);
+                }
+            }
+            0
+        },
         WM_RBUTTONDOWN|WM_CLOSE => { (*ptr).closing=true; DestroyWindow(hwnd); 0 },
         WM_ACTIVATE if wp & 0xffff == WA_INACTIVE as usize && !(*ptr).closing => { (*ptr).closing=true; (*ptr).restore_focus=false; DestroyWindow(hwnd); 0 },
-        WM_DESTROY => { PostQuitMessage(0); 0 },
+        WM_DESTROY => { if GetCursor().is_null() { SetCursor(LoadCursorW(null_mut(), IDC_ARROW)); } PostQuitMessage(0); 0 },
         _ => DefWindowProcW(hwnd,message,wp,lp),
     }
 }
@@ -344,7 +508,11 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
     GdiFlush(); // Complete the desktop blit before its DIB memory is read for the final crop.
     let settings=app.state::<crate::RuntimeState>().library.lock().map_err(|_|crate::lock_error())?.settings.clone();
     let behavior=settings.capture_behavior.as_deref().unwrap_or(if settings.edit_after_capture { "edit" } else { "copy" });
-    let mut state=Box::new(Overlay { w,h,desktop,back,closing:false,restore_focus:true,cursor:(w/2,h/2),anchor:None,result:None,choose:behavior=="choose",choosing:false,swedish:settings.language=="sv",dark:settings.theme=="dark" || (settings.theme=="system" && app.get_webview_window("main").is_some_and(|w|w.theme().ok()==Some(tauri::Theme::Dark))),menu_scale:1.0,action:Some(behavior=="edit") });
+    let guide_visibility = settings.capture_guides.unwrap_or(match settings.capture_magnifier {
+        CaptureVisibility::HoldCtrl => CaptureVisibility::HoldCtrl,
+        _ => CaptureVisibility::Off,
+    });
+    let mut state=Box::new(Overlay { w,h,desktop,back,closing:false,restore_focus:true,cursor:(w/2,h/2),anchor:None,result:None,choose:behavior=="choose",choosing:false,swedish:settings.language=="sv",dark:settings.theme=="dark" || (settings.theme=="system" && app.get_webview_window("main").is_some_and(|w|w.theme().ok()==Some(tauri::Theme::Dark))),menu_scale:1.0,action:Some(behavior=="edit"),magnifier:settings.capture_magnifier,guides:guide_visibility,selection_color:selection_tint(settings.capture_selection_color, settings.capture_custom_color.as_deref()),lens:Lens::new(settings.magnifier_size, settings.magnifier_shape),ctrl_held:false });
     let mut cursor:POINT=std::mem::zeroed(); GetCursorPos(&mut cursor); state.cursor=(cursor.x-x,cursor.y-y);
     let class:Vec<u16>="CopyloomCaptureOverlay\0".encode_utf16().collect(); let instance=GetModuleHandleW(std::ptr::null());
     let window_class=WNDCLASSW { lpfnWndProc:Some(procedure),hInstance:instance,lpszClassName:class.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_CROSS),..std::mem::zeroed() };
@@ -353,6 +521,12 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
     if hwnd.is_null() { return Err("Couldn't open the area selection.".into()); }
     if CANCEL.load(Ordering::SeqCst) { state.closing=true; DestroyWindow(hwnd); return Ok(()); }
     ShowWindow(hwnd,SW_SHOW); SetForegroundWindow(hwnd); SetFocus(hwnd);
+    if WindowFromPoint(cursor) == hwnd { SetCursor(null_mut()); }
+    if state.uses_ctrl() && GetAsyncKeyState(VK_CONTROL as i32) < 0 {
+        let before = state.pointer();
+        state.ctrl_held = true;
+        invalidate_pointer(hwnd, &state, before);
+    }
     let mut message:MSG=std::mem::zeroed(); loop {
         let status=GetMessageW(&mut message,null_mut(),0,0);
         if status<=0 { if IsWindow(hwnd)!=0 { state.closing=true; DestroyWindow(hwnd); } if status<0 { return Err("The area selection couldn't continue.".into()); } break; }
@@ -416,9 +590,15 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         assert_eq!(menu_action(1),Some(false)); assert_eq!(menu_action(2),Some(true)); assert_eq!(menu_action(0),None);
     } }
     #[test] fn selection_tint_is_linear_and_in_place() {
-        let mut pixels=vec![200;3840*2160*4]; let start=std::time::Instant::now(); tint(&mut pixels);
+        let mut pixels=vec![200;3840*2160*4]; let start=std::time::Instant::now(); tint(&mut pixels, selection_tint(CaptureSelectionColor::Blue, None));
         println!("4K selection tint: {:?}",start.elapsed());
         assert_eq!(&pixels[..4],&[203,196,176,255]); assert!(pixels.chunks_exact(4).all(|p|p==[203,196,176,255]));
+        let mut green = [200; 4];
+        tint(&mut green, selection_tint(CaptureSelectionColor::Green, None));
+        assert_eq!(green, [188, 200, 185, 255]);
+        let mut custom = [0; 4];
+        tint(&mut custom, selection_tint(CaptureSelectionColor::Custom, Some("#e01070")));
+        assert_eq!(custom, [13, 1, 26, 255]);
     }
     #[test] fn rectangle_subtraction_covers_exactly_the_difference() {
         let r=|l,t,r,b|RECT { left:l,top:t,right:r,bottom:b };
@@ -438,19 +618,34 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         let screen=GetDC(null_mut()); let (desktop,back)=(Surface::new(screen,&info).unwrap(),Surface::new(screen,&info).unwrap()); ReleaseDC(null_mut(),screen);
         let mut pixels=Vec::new(); for y in 0..h { for x in 0..w { pixels.extend_from_slice(&[0,(y%256) as u8,(x%256) as u8,255]); } }
         std::slice::from_raw_parts_mut(desktop.bits,desktop.len).copy_from_slice(&pixels);
-        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(120,120),anchor:Some((80,80)),result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false)};
+        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(120,120),anchor:Some((80,80)),result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false),magnifier:CaptureVisibility::Always,guides:CaptureVisibility::Off,selection_color:selection_tint(CaptureSelectionColor::Blue, None),lens:Lens::new(MagnifierSize::Medium, MagnifierShape::Round),ctrl_held:false};
         render(&state,state.back.dc,RECT{left:0,top:0,right:w,bottom:h});
         // Red is x and green is y in the original synthetic desktop.
         assert_eq!(GetPixel(state.back.dc,100,90),88 | (99<<8) | (27<<16));
         assert_eq!(GetPixel(state.back.dc,30,30),30 | (30<<8)); // Unselected desktop is unchanged.
-        assert_eq!(GetPixel(state.back.dc,94+60,94+72),110 | (112<<8));
+        let rect = state.lens.rect((120, 120), w, h);
+        assert_eq!((rect.left, rect.top), (132, 132));
+        let rect = state.lens.rect((490, 490), w, h);
+        assert_eq!((rect.left, rect.top), (292, 292));
+        assert_eq!(GetPixel(state.back.dc,132+60,132+72),115 | (117<<8));
+        assert_eq!(GetPixel(state.back.dc,80,89),70 | (98<<8) | (27<<16)); // The first selected pixel is tinted without a border.
+        assert_eq!(GetPixel(state.back.dc,79,89),79 | (89<<8));
+        assert_eq!(GetPixel(state.back.dc,120,120),0);
+        let center = state.lens.rect((120,120),w,h);
+        assert_eq!(GetPixel(state.back.dc,(center.left+center.right)/2,(center.top+center.bottom)/2),120 | (120<<8));
         assert_eq!(GetPixel(state.desktop.dc,100,90),100 | (90<<8)); // The frozen snapshot is never drawn on.
         // Moving the cursor only needs the damaged areas repainted.
-        let before=(state.cursor,state.anchor); state.cursor=(122,121);
-        for rect in damage(w,h,before,(state.cursor,state.anchor)) { render(&state,state.back.dc,rect); }
+        let before=state.pointer(); state.cursor=(122,121);
+        for rect in damage(w,h,before,state.pointer()) { render(&state,state.back.dc,rect); }
         assert_eq!(GetPixel(state.back.dc,101,90),88 | (99<<8) | (27<<16));
-        assert_eq!(GetPixel(state.back.dc,94+2+60,94+1+72),112 | (113<<8));
+        assert_eq!(GetPixel(state.back.dc,134+60,133+72),117 | (118<<8));
         assert_eq!(GetPixel(state.back.dc,450,450),(450%256) | ((450%256)<<8));
+        state.guides = CaptureVisibility::Always;
+        render(&state,state.back.dc,RECT{left:0,top:0,right:w,bottom:h});
+        assert_eq!(GetPixel(state.back.dc,122,40),0x00e1e1e1);
+        assert_eq!(GetPixel(state.back.dc,122,200),0x00282828);
+        assert_eq!(GetPixel(state.back.dc,121,40),121 | (40<<8));
+        assert_eq!(GetPixel(state.back.dc,123,40),123 | (40<<8));
         GdiFlush();
         let mut rgba=state.back.pixels().to_vec();
         for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0,2); pixel[3]=255; }
@@ -483,22 +678,41 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
         let pixels=std::slice::from_raw_parts_mut(desktop.bits,desktop.len);
         for (i,pixel) in pixels.chunks_exact_mut(4).enumerate() { let (x,y)=(i%w as usize,i/w as usize); pixel.copy_from_slice(&[(x*7%256) as u8,(y*5%256) as u8,((x+y)%256) as u8,255]); }
         let all=RECT { left:0,top:0,right:w,bottom:h };
-        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(260,200),anchor:None,result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false)};
-        render(&state,incremental.dc,all);
+        let mut state=Overlay{w,h,desktop,back,closing:false,restore_focus:true,cursor:(260,200),anchor:None,result:None,choose:false,choosing:false,swedish:false,dark:false,menu_scale:1.0,action:Some(false),magnifier:CaptureVisibility::Always,guides:CaptureVisibility::Off,selection_color:selection_tint(CaptureSelectionColor::Blue, None),lens:Lens::new(MagnifierSize::Medium, MagnifierShape::Round),ctrl_held:false};
         let anchor=Some((260,200));
         // Hover, press, grow in each direction, cross the anchor, hug every screen edge, shrink to a sliver, jump.
         let steps=[((265,204),None),((260,200),anchor),((300,250),anchor),((420,330),anchor),((419,331),anchor),((200,120),anchor),((5,3),anchor),((0,399),anchor),
             ((519,0),anchor),((519,399),anchor),((261,201),anchor),((262,390),anchor),((40,210),anchor),((60,215),anchor),((500,190),anchor)];
-        for (index,(cursor,anchor)) in steps.into_iter().enumerate() {
-            let before=(state.cursor,state.anchor); state.cursor=cursor; state.anchor=anchor;
-            let rects=coalesce(damage(w,h,before,(cursor,anchor)));
-            for rect in &rects { render(&state,incremental.dc,*rect); }
-            render(&state,full.dc,all); GdiFlush();
-            let first=incremental.pixels().chunks_exact(4).zip(full.pixels().chunks_exact(4)).position(|(a,b)|a!=b);
-            assert!(first.is_none(),"step {index}: first differing pixel at {:?}",first.map(|i|(i%w as usize,i/w as usize)));
+        for (magnifier, guides) in [
+            (CaptureVisibility::Always, CaptureVisibility::Off),
+            (CaptureVisibility::HoldCtrl, CaptureVisibility::Always),
+            (CaptureVisibility::Off, CaptureVisibility::HoldCtrl),
+        ] {
+            state.magnifier = magnifier;
+            state.guides = guides;
+            state.lens = Lens::new(MagnifierSize::Small, MagnifierShape::RoundedRectangle);
+            state.ctrl_held = false;
+            render(&state, incremental.dc, all);
+            let stationary = (state.cursor, state.anchor);
+            for (index, (cursor, anchor)) in [stationary, stationary].into_iter().chain(steps).enumerate() {
+                let before = state.pointer();
+                state.cursor = cursor;
+                state.anchor = anchor;
+                state.ctrl_held = index == 0 || (3..12).contains(&index);
+                let after = state.pointer();
+                assert_eq!(after.guides, guides == CaptureVisibility::Always || (guides == CaptureVisibility::HoldCtrl && state.ctrl_held));
+                assert_eq!(after.lens.is_some(), magnifier == CaptureVisibility::Always || (magnifier == CaptureVisibility::HoldCtrl && state.ctrl_held));
+                for rect in coalesce(damage(w, h, before, after)) { render(&state, incremental.dc, rect); }
+                render(&state, full.dc, all);
+                GdiFlush();
+                let first = incremental.pixels().chunks_exact(4).zip(full.pixels().chunks_exact(4)).position(|(a,b)|a!=b);
+                assert!(first.is_none(), "{magnifier:?}, step {index}: first differing pixel at {:?}", first.map(|i|(i%w as usize,i/w as usize)));
+            }
         }
         // 4K: a one-pixel drag of a 2800 x 1700 selection repaints edges, labels and magnifier, not the selection.
-        let repainted:i32=damage(3840,2160,((3000,1900),Some((200,200))),((3001,1901),Some((200,200)))).iter().map(|r|(r.right-r.left)*(r.bottom-r.top)).sum();
+        let before = Pointer { cursor: (3000,1900), anchor: Some((200,200)), lens: Some(Lens::new(MagnifierSize::Large, MagnifierShape::RoundedRectangle)), guides: false };
+        let after = Pointer { cursor: (3001,1901), ..before };
+        let repainted:i32=damage(3840,2160,before,after).iter().map(|r|(r.right-r.left)*(r.bottom-r.top)).sum();
         assert!(repainted<2800*1700/10,"repainted {repainted} px");
     } }
 }

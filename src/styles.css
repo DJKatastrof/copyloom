@@ -272,6 +272,7 @@ input, textarea, [contenteditable="true"] { user-select: text; }
 .settings-content .startup-mode { margin: 0; }
 .settings-content .setting-row > :last-child:not(:first-child) { flex-shrink: 0; }
 .settings-content .setting-row > .select-control { width: 224px; }
+.capture-color-picker { width: 64px; height: 36px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); cursor: pointer; }
 .settings-content .setting-row p { margin-top: 4px; font-size: 12px; line-height: 1.55; }
 .settings-content .setting-row label { font-size: 13px; }
 .settings-content .shortcut-controls { flex-wrap: wrap; justify-content: flex-end; max-width: 280px; }

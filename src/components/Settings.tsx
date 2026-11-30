@@ -3,7 +3,7 @@ import { useConfirmation } from './ConfirmDialog';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, RotateCcw } from 'lucide-react';
 import { DEFAULT_SETTINGS, clipsBefore, expiredClips, normalizeCaptureShortcut, normalizeShortcut, validateSettings } from '../domain/library';
-import type { Action, Library, Settings as AppSettings } from '../domain/library';
+import type { Action, CaptureVisibility, Library, Settings as AppSettings } from '../domain/library';
 import { desktop, setCaptureRecording as suspendCaptureShortcut, subscribeRecordedShortcut, getWinV, setWinV, restartExplorer } from '../services/runtime';
 import type { WinVStatus } from '../services/runtime';
 import AutostartSettings from './AutostartSettings';
@@ -28,6 +28,11 @@ function retentionLabel(days: number | null): string {
 export default function Settings({ library, act, deleteClips }: { library: Library; act: (action: Action) => Promise<boolean>; deleteClips: (ids: string[]) => Promise<boolean> }) {
   const { confirm, dialog } = useConfirmation();
   const settings = library.settings;
+  const captureGuides = settings.captureGuides ?? (settings.captureMagnifier === 'holdCtrl' ? 'holdCtrl' : 'off');
+  const colorInput = useRef<HTMLInputElement>(null);
+  const captureVisibilityOptions = [
+    { value: 'always', label: t("Always show") }, { value: 'holdCtrl', label: t("While holding Ctrl") }, { value: 'off', label: t("Off") },
+  ];
   const [customRetention, setCustomRetention] = useState(settings.retentionDays !== null && !RETENTION.includes(settings.retentionDays));
   const [retentionDraft, setRetentionDraft] = useState(String(settings.retentionDays ?? 30));
   const [retentionBusy, setRetentionBusy] = useState(false);
@@ -133,6 +138,13 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
   }
   const today = new Date(), todayValue = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const latestApply = useRef(apply); latestApply.current = apply;
+  useEffect(() => {
+    const input = colorInput.current;
+    if (!input) return;
+    const save = () => void latestApply.current({ captureCustomColor: input.value });
+    input.addEventListener('change', save);
+    return () => input.removeEventListener('change', save);
+  }, [section, settings.captureSelectionColor, settings.captureCustomColor]);
   const pendingRef = useRef(pendingCapture); pendingRef.current = pendingCapture;
   // Windows has released Print Screen (checked again on focus): use the key that was waiting for it.
   const blocked = useCallback((value: boolean) => {
@@ -276,6 +288,33 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
       </div></div>
       {settings.captureShortcut === 'Shift+Super+S' && <p>{t("Win+Shift+S takes screenshots in Copyloom. Win+S and Win+V are unchanged.")}</p>}
       <CaptureWarning selected={pendingCapture ?? settings.captureShortcut ?? null} saved={settings.captureShortcut ?? null} recording={!!recording} onBlocked={blocked} />
+      <div className="setting-row"><label htmlFor="capture-magnifier">{t("Magnifier")}</label>
+        <Select id="capture-magnifier" label={t("Magnifier")} disabled={captureBusy} value={settings.captureMagnifier ?? 'always'} onChange={value => void apply({ captureMagnifier: value as CaptureVisibility, captureGuides })} options={captureVisibilityOptions} />
+      </div>
+      <div className="setting-row"><label htmlFor="magnifier-size">{t("Magnifier size")}</label>
+        <Select id="magnifier-size" label={t("Magnifier size")} disabled={captureBusy || settings.captureMagnifier === 'off'} value={settings.magnifierSize ?? 'medium'} onChange={value => void apply({ magnifierSize: value as AppSettings['magnifierSize'] })} options={[
+          { value: 'small', label: t("Small") }, { value: 'medium', label: t("Medium") }, { value: 'large', label: t("Large") },
+        ]} />
+      </div>
+      <div className="setting-row"><label htmlFor="magnifier-shape">{t("Magnifier shape")}</label>
+        <Select id="magnifier-shape" label={t("Magnifier shape")} disabled={captureBusy || settings.captureMagnifier === 'off'} value={settings.magnifierShape ?? 'round'} onChange={value => void apply({ magnifierShape: value as AppSettings['magnifierShape'] })} options={[
+          { value: 'round', label: t("Round") }, { value: 'roundedRectangle', label: t("Rounded rectangle") },
+        ]} />
+      </div>
+      <div className="setting-row"><label htmlFor="capture-guides">{t("Guide lines")}</label>
+        <Select id="capture-guides" label={t("Guide lines")} disabled={captureBusy} value={captureGuides} onChange={value => void apply({ captureGuides: value as CaptureVisibility })} options={captureVisibilityOptions} />
+      </div>
+      <div className="setting-row"><label htmlFor="capture-selection-color">{t("Selection color")}</label>
+        <Select id="capture-selection-color" label={t("Selection color")} disabled={captureBusy} value={settings.captureSelectionColor ?? 'blue'} onChange={value => void apply({ captureSelectionColor: value as AppSettings['captureSelectionColor'] })} options={[
+          { value: 'blue', label: t("Blue") }, { value: 'green', label: t("Green") },
+          { value: 'orange', label: t("Orange") }, { value: 'purple', label: t("Purple") },
+          { value: 'custom', label: t("Custom color") },
+        ]} />
+      </div>
+      {settings.captureSelectionColor === 'custom' && <div className="setting-row">
+        <label htmlFor="capture-custom-color">{t("Custom color")}</label>
+        <input id="capture-custom-color" className="capture-color-picker" type="color" ref={colorInput} key={settings.captureCustomColor} defaultValue={settings.captureCustomColor ?? '#00a9e6'} disabled={captureBusy} />
+      </div>}
       <div className="setting-row"><div><label htmlFor="after-capture">{t("After screenshot")}</label><p>{t("The original is always kept in the history.")}</p></div>
         <Select id="after-capture" label={t("After screenshot")} disabled={captureBusy} value={settings.captureBehavior ?? (settings.editAfterCapture ? 'edit' : 'copy')} onChange={value => void apply({ captureBehavior: value as 'copy' | 'edit' | 'choose', editAfterCapture: value === 'edit' })} options={[{ value: 'copy', label: t("Copy to clipboard") }, { value: 'edit', label: t("Open in editor") }, { value: 'choose', label: t("Show Copy / Edit menu") }]} />
       </div>

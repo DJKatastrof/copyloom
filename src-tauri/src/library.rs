@@ -64,6 +64,50 @@ pub struct Category {
     pub clip_order: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureVisibility {
+    #[default]
+    Always,
+    HoldCtrl,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureSelectionColor {
+    #[default]
+    Blue,
+    Green,
+    Orange,
+    Purple,
+    Custom,
+}
+
+pub fn parse_capture_color(value: &str) -> Option<[u8; 3]> {
+    let digits = value.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) { return None; }
+    let [_, red, green, blue] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some([red, green, blue])
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MagnifierSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MagnifierShape {
+    #[default]
+    Round,
+    RoundedRectangle,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -82,6 +126,18 @@ pub struct Settings {
     pub edit_after_capture: bool,
     #[serde(default)]
     pub capture_behavior: Option<String>,
+    #[serde(default)]
+    pub capture_magnifier: CaptureVisibility,
+    #[serde(default)]
+    pub capture_guides: Option<CaptureVisibility>,
+    #[serde(default)]
+    pub capture_selection_color: CaptureSelectionColor,
+    #[serde(default)]
+    pub capture_custom_color: Option<String>,
+    #[serde(default)]
+    pub magnifier_size: MagnifierSize,
+    #[serde(default)]
+    pub magnifier_shape: MagnifierShape,
     #[serde(default = "default_language")]
     pub language: String,
     /// Win+V also opens the quick panel, once Windows has released it.
@@ -121,6 +177,12 @@ impl Default for Settings {
             paste_directly: true,
             edit_after_capture: false,
             capture_behavior: None,
+            capture_magnifier: CaptureVisibility::default(),
+            capture_guides: None,
+            capture_selection_color: CaptureSelectionColor::default(),
+            capture_custom_color: None,
+            magnifier_size: MagnifierSize::default(),
+            magnifier_shape: MagnifierShape::default(),
             language: default_language(),
             win_v: false,
             excluded_programs: vec![],
@@ -425,6 +487,9 @@ mod exclusion_tests {
 }
 
 pub fn validate_settings(settings: &Settings) -> Result<(), String> {
+    if settings.capture_custom_color.as_deref().is_some_and(|color| parse_capture_color(color).is_none()) {
+        return Err("Invalid custom selection color.".into());
+    }
     if settings.excluded_programs.len() > 100 || settings.excluded_programs.iter().any(|name| name.len() > 260 || name.len() <= 4 || !name.to_ascii_lowercase().ends_with(".exe") || name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))) {
         return Err("Enter the executable name, such as KeePass.exe (up to 100 programs).".into());
     }
