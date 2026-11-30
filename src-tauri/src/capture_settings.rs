@@ -1,8 +1,32 @@
 use serde::Serialize;
 use tauri::Manager;
 
-pub const PRINT_SCREEN_CONFLICT: &str = "Windows is using Print Screen for screen capture. Turn it off in Windows settings → Accessibility → Keyboard, or choose another key in Copyloom.";
+pub const PRINT_SCREEN_CONFLICT: &str = "Windows is using Print Screen for screen capture. Turn it off in Windows settings, or choose another key in Copyloom.";
 pub const WIN_SHIFT_S: &str = "Shift+Super+S";
+const ACCESSIBILITY_KEYBOARD_URI: &str = "ms-settings:easeofaccess-keyboard";
+const DEVICES_KEYBOARD_URI: &str = "ms-settings:devices-keyboard";
+
+fn print_screen_is_in_devices(catalog: &str) -> bool {
+    catalog.split("</SearchableContent>").any(|entry| {
+        entry.contains("SystemSettings_Accessibility_UsePrintScreenKeyForSnippingEnabled3")
+            && entry.contains("SettingsPageDevicesKeyboard")
+    })
+}
+
+fn devices_keyboard_page() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        // Use the installed Settings search catalog because the new page rolled out gradually.
+        let Some(root) = std::env::var_os("SystemRoot") else { return false; };
+        let Ok(entries) = std::fs::read_dir(std::path::Path::new(&root).join("ImmersiveControlPanel/Settings")) else { return false; };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("AllSystemSettings_") && name.ends_with(".xml")
+                && std::fs::read_to_string(entry.path()).is_ok_and(|catalog| print_screen_is_in_devices(&catalog))
+        })
+    })
+}
 
 pub fn ensure_available(shortcut: &str, windows_enabled: Option<bool>) -> Result<(), String> {
     if shortcut.eq_ignore_ascii_case("PrintScreen") && windows_enabled == Some(true) {
@@ -31,7 +55,7 @@ pub fn print_screen_enabled() -> Result<Option<bool>, String> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Environment { print_screen_enabled: Option<bool>, registered: bool }
+pub struct Environment { print_screen_enabled: Option<bool>, registered: bool, devices_keyboard_page: bool }
 
 #[tauri::command]
 pub async fn get_capture_environment(app: tauri::AppHandle) -> Result<Environment, String> {
@@ -42,7 +66,7 @@ pub async fn get_capture_environment(app: tauri::AppHandle) -> Result<Environmen
 fn environment(app: &tauri::AppHandle) -> Result<Environment, String> {
     let state = app.state::<crate::RuntimeState>();
     let settings = state.library.lock().map_err(|_| crate::lock_error())?.settings.clone();
-    Ok(Environment { print_screen_enabled: print_screen_enabled()?, registered: settings.capture_shortcut.as_deref().is_some_and(|key| crate::capture_shortcut_registered(app, key)) })
+    Ok(Environment { print_screen_enabled: print_screen_enabled()?, registered: settings.capture_shortcut.as_deref().is_some_and(|key| crate::capture_shortcut_registered(app, key)), devices_keyboard_page: devices_keyboard_page() })
 }
 
 #[tauri::command]
@@ -62,7 +86,8 @@ pub async fn retry_capture_shortcut(app: tauri::AppHandle) -> Result<Environment
 
 #[tauri::command]
 pub fn open_keyboard_settings() -> Result<(), String> {
-    shell_open("ms-settings:easeofaccess-keyboard").map_err(|_| "Could not open Windows settings. Open Accessibility → Keyboard manually.".into())
+    if devices_keyboard_page() && shell_open(DEVICES_KEYBOARD_URI).is_ok() { return Ok(()); }
+    shell_open(ACCESSIBILITY_KEYBOARD_URI).map_err(|_| "Could not open Windows settings. Search for Print Screen in Windows settings.".into())
 }
 
 /// Opens a folder or settings URI the way Explorer would.
@@ -81,11 +106,18 @@ mod tests {
     use super::*;
     #[test]
     fn warns_only_for_known_enabled_print_screen() {
-        assert!(ensure_available("PrintScreen", Some(true)).unwrap_err().contains("Accessibility"));
+        assert_eq!(ensure_available("PrintScreen", Some(true)).unwrap_err(), PRINT_SCREEN_CONFLICT);
         assert!(ensure_available("F8", Some(true)).is_ok());
         assert!(ensure_available("Ctrl+PrintScreen", Some(true)).is_ok());
         assert!(ensure_available("PrintScreen", Some(false)).is_ok());
         assert!(ensure_available("PrintScreen", None).is_ok());
+    }
+    #[test]
+    fn chooses_devices_only_if_the_print_screen_setting_is_on_that_page() {
+        let setting = "<SettingID>SystemSettings_Accessibility_UsePrintScreenKeyForSnippingEnabled3</SettingID>";
+        let devices = "<PageID>SettingsPageDevicesKeyboard</PageID>";
+        assert!(print_screen_is_in_devices(&format!("<SearchableContent>{devices}{setting}</SearchableContent>")));
+        assert!(!print_screen_is_in_devices(&format!("<SearchableContent>{devices}</SearchableContent><SearchableContent>{setting}</SearchableContent>")));
     }
     #[cfg(windows)]
     #[test]

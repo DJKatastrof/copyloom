@@ -41,7 +41,10 @@ export interface Settings {
   captureGuides?: CaptureVisibility | null;
   captureSelectionColor?: 'blue' | 'green' | 'orange' | 'purple' | 'custom';
   captureCustomColor?: string | null;
+  captureSelectionOpacity?: number | null;
+  captureShowDimensions?: boolean;
   magnifierSize?: 'small' | 'medium' | 'large';
+  magnifierScale?: number | null;
   magnifierShape?: 'round' | 'roundedRectangle';
   language?: 'en' | 'sv';
   winV?: boolean;
@@ -143,7 +146,9 @@ export function validateSettings(settings: Settings): Settings {
   if (settings.captureGuides != null && !['always', 'holdCtrl', 'off'].includes(settings.captureGuides)) throw new Error('Invalid screenshot guide mode.');
   if (settings.captureSelectionColor !== undefined && !['blue', 'green', 'orange', 'purple', 'custom'].includes(settings.captureSelectionColor)) throw new Error('Invalid screenshot selection color.');
   if (settings.captureCustomColor != null && !/^#[\da-f]{6}$/i.test(settings.captureCustomColor)) throw new Error('Invalid custom selection color.');
+  if (settings.captureSelectionOpacity != null && (!Number.isInteger(settings.captureSelectionOpacity) || settings.captureSelectionOpacity < 0 || settings.captureSelectionOpacity > 100)) throw new Error('Selection opacity must be between 0% and 100%.');
   if (settings.magnifierSize !== undefined && !['small', 'medium', 'large'].includes(settings.magnifierSize)) throw new Error('Invalid magnifier size.');
+  if (settings.magnifierScale != null && (!Number.isInteger(settings.magnifierScale) || settings.magnifierScale < 50 || settings.magnifierScale > 150)) throw new Error('Magnifier size must be between 50% and 150%.');
   if (settings.magnifierShape !== undefined && !['round', 'roundedRectangle'].includes(settings.magnifierShape)) throw new Error('Invalid magnifier shape.');
   if (settings.editAfterCapture !== undefined && typeof settings.editAfterCapture !== 'boolean') throw new Error('Invalid editor setting after screenshot.');
   if (settings.pasteDirectly !== undefined && typeof settings.pasteDirectly !== 'boolean') throw new Error('Invalid paste setting.');

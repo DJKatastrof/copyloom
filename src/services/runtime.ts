@@ -185,7 +185,7 @@ export async function saveClipImage(clip: Clip): Promise<string | null> {
   return invoke('save_clip_image', { id: clip.id, name: imageFileName({ createdAt: clip.createdAt, source: clip.sourceApp?.name, customTitle: clip.customTitle ? clip.title : null }) });
 }
 
-export type CaptureEnvironment = { printScreenEnabled: boolean | null; registered: boolean };
+export type CaptureEnvironment = { printScreenEnabled: boolean | null; registered: boolean; devicesKeyboardPage?: boolean };
 export async function getCaptureEnvironment(): Promise<CaptureEnvironment> {
   return desktop ? invoke('get_capture_environment') : { printScreenEnabled: null, registered: false };
 }

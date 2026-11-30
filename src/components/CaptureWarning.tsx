@@ -16,7 +16,9 @@ export default function CaptureWarning({ selected, saved, recording, onBlocked }
   if (!desktop || (selected !== 'PrintScreen' && !status?.printScreenEnabled)) return null;
   return <div className={'settings-notice' + (status?.printScreenEnabled ? ' warning' : '')}><AlertCircle size={18} aria-hidden="true" /><div>
     <p className="notice-title" role={status?.printScreenEnabled ? 'alert' : 'status'}>{status?.printScreenEnabled ? t("Windows is using Print Screen") : status?.printScreenEnabled === false ? t("Windows’ Print Screen shortcut is off") : t("Check Print Screen in Windows")}</p>
-    {status?.printScreenEnabled !== false ? <p>{t("Open Accessibility → Keyboard in Windows. Turn off “Use the Print screen key to open screen capture” to use the key in Copyloom. You can also choose another key above.")}</p> : <p>{status.registered && selected === saved ? t("Copyloom uses Print Screen.") : t("Select Check again to use Print Screen in Copyloom.")}</p>}
+    {status?.printScreenEnabled !== false ? <p>{t('In Windows, open {path} and turn off “Use the Print screen key to open screen capture”. You can also choose another key above.', {
+      path: status?.devicesKeyboardPage ? t('Bluetooth & devices → Keyboard') : t('Accessibility → Keyboard'),
+    })}</p> : <p>{status.registered && selected === saved ? t("Copyloom uses Print Screen.") : t("Select Check again to use Print Screen in Copyloom.")}</p>}
     <div className="notice-actions"><button className="subtle-button" onClick={() => { void openKeyboardSettings().catch(cause => setError(String(cause))); }}><ExternalLink size={14} />{t("Open Windows settings")}</button><button className="text-button" disabled={checking || recording} onClick={async () => {
       setChecking(true); setError('');
       try { const value = selected === saved ? await retryCaptureShortcut() : await getCaptureEnvironment(); setStatus(value); onBlocked(value.printScreenEnabled === true); }

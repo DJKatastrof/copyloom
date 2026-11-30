@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.44 – 2026-11-30
+
+- Adjust the magnifier size from 50% to 150%. Its smooth outline adapts to the background, and the image inside stays pixel-sharp.
+- A small plus marks the pointer, with a gap in the guide lines around it. Set selection opacity anywhere from 0% to 100%.
+- Selection dimensions have tighter labels. Turn off *Show selection dimensions* under Settings → Screenshot to hide them.
+- The Print Screen notice opens the Windows Settings page that contains the toggle and gives its buttons more room.
+
 ## 0.1.43 – 2026-11-30
 
 - Both magnifier shapes now have a dark gray outline.

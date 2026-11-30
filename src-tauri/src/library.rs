@@ -135,7 +135,13 @@ pub struct Settings {
     #[serde(default)]
     pub capture_custom_color: Option<String>,
     #[serde(default)]
+    pub capture_selection_opacity: Option<u16>,
+    #[serde(default = "enabled_by_default")]
+    pub capture_show_dimensions: bool,
+    #[serde(default)]
     pub magnifier_size: MagnifierSize,
+    #[serde(default)]
+    pub magnifier_scale: Option<u16>,
     #[serde(default)]
     pub magnifier_shape: MagnifierShape,
     #[serde(default = "default_language")]
@@ -181,7 +187,10 @@ impl Default for Settings {
             capture_guides: None,
             capture_selection_color: CaptureSelectionColor::default(),
             capture_custom_color: None,
+            capture_selection_opacity: None,
+            capture_show_dimensions: true,
             magnifier_size: MagnifierSize::default(),
+            magnifier_scale: None,
             magnifier_shape: MagnifierShape::default(),
             language: default_language(),
             win_v: false,
@@ -487,6 +496,12 @@ mod exclusion_tests {
 }
 
 pub fn validate_settings(settings: &Settings) -> Result<(), String> {
+    if settings.capture_selection_opacity.is_some_and(|opacity| opacity > 100) {
+        return Err("Selection opacity must be between 0% and 100%.".into());
+    }
+    if settings.magnifier_scale.is_some_and(|scale| !(50..=150).contains(&scale)) {
+        return Err("Magnifier size must be between 50% and 150%.".into());
+    }
     if settings.capture_custom_color.as_deref().is_some_and(|color| parse_capture_color(color).is_none()) {
         return Err("Invalid custom selection color.".into());
     }

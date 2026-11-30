@@ -24,12 +24,34 @@ function retentionLabel(days: number | null): string {
   return t('{count} days', { count: days });
 }
 
+function PercentControl({ id, value, min = 0, max = 100, disabled, onSave }: {
+  id: string; value: number; min?: number; max?: number; disabled: boolean; onSave: (value: number) => Promise<boolean>;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState(value);
+  const saveValue = useRef(onSave); saveValue.current = onSave;
+  useEffect(() => {
+    setDraft(value);
+    const control = input.current!;
+    const save = async () => { if (!await saveValue.current(control.valueAsNumber)) setDraft(value); };
+    control.addEventListener('change', save);
+    return () => control.removeEventListener('change', save);
+  }, [value]);
+  return <div className="percent-control">
+    <input id={id} type="range" min={min} max={max} value={draft} aria-valuetext={`${draft}%`} ref={input}
+      onChange={event => setDraft(event.currentTarget.valueAsNumber)} disabled={disabled} />
+    <output aria-hidden="true">{draft}%</output>
+  </div>;
+}
+
 /** Changes apply directly, except shorter retention and actions that delete history. */
 export default function Settings({ library, act, deleteClips }: { library: Library; act: (action: Action) => Promise<boolean>; deleteClips: (ids: string[]) => Promise<boolean> }) {
   const { confirm, dialog } = useConfirmation();
   const settings = library.settings;
   const captureGuides = settings.captureGuides ?? (settings.captureMagnifier === 'holdCtrl' ? 'holdCtrl' : 'off');
   const colorInput = useRef<HTMLInputElement>(null);
+  const magnifierScale = settings.magnifierScale ?? (settings.magnifierSize === 'small' ? 81 : settings.magnifierSize === 'large' ? 132 : 100);
+  const selectionOpacity = settings.captureSelectionOpacity ?? (settings.captureSelectionColor === 'custom' ? 55 : 12);
   const captureVisibilityOptions = [
     { value: 'always', label: t("Always show") }, { value: 'holdCtrl', label: t("While holding Ctrl") }, { value: 'off', label: t("Off") },
   ];
@@ -292,9 +314,7 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
         <Select id="capture-magnifier" label={t("Magnifier")} disabled={captureBusy} value={settings.captureMagnifier ?? 'always'} onChange={value => void apply({ captureMagnifier: value as CaptureVisibility, captureGuides })} options={captureVisibilityOptions} />
       </div>
       <div className="setting-row"><label htmlFor="magnifier-size">{t("Magnifier size")}</label>
-        <Select id="magnifier-size" label={t("Magnifier size")} disabled={captureBusy || settings.captureMagnifier === 'off'} value={settings.magnifierSize ?? 'medium'} onChange={value => void apply({ magnifierSize: value as AppSettings['magnifierSize'] })} options={[
-          { value: 'small', label: t("Small") }, { value: 'medium', label: t("Medium") }, { value: 'large', label: t("Large") },
-        ]} />
+        <PercentControl id="magnifier-size" min={50} max={150} value={magnifierScale} disabled={captureBusy || settings.captureMagnifier === 'off'} onSave={value => apply({ magnifierScale: value })} />
       </div>
       <div className="setting-row"><label htmlFor="magnifier-shape">{t("Magnifier shape")}</label>
         <Select id="magnifier-shape" label={t("Magnifier shape")} disabled={captureBusy || settings.captureMagnifier === 'off'} value={settings.magnifierShape ?? 'round'} onChange={value => void apply({ magnifierShape: value as AppSettings['magnifierShape'] })} options={[
@@ -315,6 +335,12 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
         <label htmlFor="capture-custom-color">{t("Custom color")}</label>
         <input id="capture-custom-color" className="capture-color-picker" type="color" ref={colorInput} key={settings.captureCustomColor} defaultValue={settings.captureCustomColor ?? '#00a9e6'} disabled={captureBusy} />
       </div>}
+      <div className="setting-row"><label htmlFor="selection-opacity">{t("Selection opacity")}</label>
+        <PercentControl id="selection-opacity" value={selectionOpacity} disabled={captureBusy} onSave={value => apply({ captureSelectionOpacity: value })} />
+      </div>
+      <div className="setting-row"><label htmlFor="capture-show-dimensions">{t("Show selection dimensions")}</label>
+        <label className="setting-switch"><input id="capture-show-dimensions" role="switch" type="checkbox" checked={settings.captureShowDimensions ?? true} disabled={captureBusy} onChange={event => void apply({ captureShowDimensions: event.target.checked })} /><span aria-hidden="true">{settings.captureShowDimensions !== false ? t("On") : t("Off")}</span></label>
+      </div>
       <div className="setting-row"><div><label htmlFor="after-capture">{t("After screenshot")}</label><p>{t("The original is always kept in the history.")}</p></div>
         <Select id="after-capture" label={t("After screenshot")} disabled={captureBusy} value={settings.captureBehavior ?? (settings.editAfterCapture ? 'edit' : 'copy')} onChange={value => void apply({ captureBehavior: value as 'copy' | 'edit' | 'choose', editAfterCapture: value === 'edit' })} options={[{ value: 'copy', label: t("Copy to clipboard") }, { value: 'edit', label: t("Open in editor") }, { value: 'choose', label: t("Show Copy / Edit menu") }]} />
       </div>

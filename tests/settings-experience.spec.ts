@@ -15,7 +15,7 @@ async function host(page: Page, saved: string | null = null, enabled: boolean | 
       if(command==='load_library')return library;
       if(command==='get_autostart')return {enabled:state.autostart,currentExecutable:state.autostart};
       if(command==='set_autostart'){state.autostartWrites++;state.autostart=args.enabled;return {enabled:state.autostart,currentExecutable:state.autostart};}
-      if(command==='get_capture_environment')return {printScreenEnabled:state.enabled,registered:state.registered};
+      if(command==='get_capture_environment')return {printScreenEnabled:state.enabled,registered:state.registered,devicesKeyboardPage:state.enabled!==null};
       if(command==='retry_capture_shortcut'){if(state.enabled)throw 'Windows is using Print Screen';state.registered=true;return {printScreenEnabled:state.enabled,registered:true};}
       if(command==='open_keyboard_settings'){state.opened++;return;}
       if(command==='set_capture_recording')return;
@@ -37,6 +37,7 @@ test('Print Screen conflict is actionable and rechecked after returning from Win
   await host(page);await capture(page).click();
   await recordPrintScreen(page);
   await expect(page.getByRole('alert')).toHaveText('Windows is using Print Screen');
+  await expect(page.getByText(/Bluetooth & devices → Keyboard/)).toBeVisible();
   // Print Screen waits until Windows lets go of it; nothing is saved meanwhile.
   expect(await page.evaluate(()=>(window as any).settingsHost.writes.length)).toBe(0);
   await page.screenshot({path:'.impeccable/review/settings-capture-en.png'});
@@ -59,6 +60,7 @@ test('unknown Windows state stays uncertain; another key remains usable',async({
   await host(page,null,null);await capture(page).click();
   await recordPrintScreen(page);
   await expect(page.getByText('Check Print Screen in Windows')).toBeVisible();
+  await expect(page.getByText(/Accessibility → Keyboard/)).toBeVisible();
   expect(await page.evaluate(()=>(window as any).settingsHost.writes.at(-1).captureShortcut)).toBe('PrintScreen');
   const recorder=page.locator('.settings-section').getByRole('button',{name:'Keyboard shortcut',exact:true});
   await recorder.click();await page.keyboard.press('F8');
@@ -84,7 +86,7 @@ test('English default, saved Swedish language, capture menu and staged startup s
   await expect(selectionColor).toHaveText('Blå');
   await magnifier.click(); await page.getByRole('option', { name: 'Av', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).settingsHost.writes.at(-1).captureMagnifier)).toBe('off');
-  const size = page.getByRole('combobox', { name: 'Förstoringsglasets storlek', exact: true });
+  const size = page.getByRole('slider', { name: 'Förstoringsglasets storlek', exact: true });
   const shape = page.getByRole('combobox', { name: 'Förstoringsglasets form', exact: true });
   await expect(size).toBeDisabled();
   await expect(shape).toBeDisabled();
@@ -93,14 +95,15 @@ test('English default, saved Swedish language, capture menu and staged startup s
   await selectionColor.click(); await page.getByRole('option', { name: 'Grön', exact: true }).click();
   await magnifier.click(); await page.getByRole('option', { name: 'När Ctrl hålls ned', exact: true }).click();
   await expect(magnifier).toHaveText('När Ctrl hålls ned');
-  await expect(size).toHaveText('Mellan');
+  await expect(size).toHaveValue('100');
   await expect(shape).toHaveText('Rund');
-  await size.click(); await page.getByRole('option', { name: 'Stor', exact: true }).click();
+  await size.fill('125'); await expect(size).toHaveAttribute('aria-valuetext', '125%');
+  await expect.poll(() => page.evaluate(() => (window as any).settingsHost.writes.at(-1)?.magnifierScale)).toBe(125);
   await shape.click(); await page.getByRole('option', { name: 'Rundad rektangel', exact: true }).click();
   await page.getByRole('combobox',{name:'Efter skärmbild'}).click();await page.getByRole('option',{name:'Visa Kopiera / Redigera'}).click();
   await expect.poll(()=>page.evaluate(()=>(window as any).settingsHost.writes.at(-1).captureBehavior)).toBe('choose');
   expect(await page.evaluate(() => (window as any).settingsHost.writes.at(-1).captureMagnifier)).toBe('holdCtrl');
-  expect(await page.evaluate(() => (window as any).settingsHost.writes.at(-1))).toMatchObject({ magnifierSize: 'large', magnifierShape: 'roundedRectangle', captureGuides: 'always', captureSelectionColor: 'green' });
+  expect(await page.evaluate(() => (window as any).settingsHost.writes.at(-1))).toMatchObject({ magnifierScale: 125, magnifierShape: 'roundedRectangle', captureGuides: 'always', captureSelectionColor: 'green' });
   await selectionColor.click(); await page.getByRole('option', { name: 'Egen färg', exact: true }).click();
   const customColor = page.getByLabel('Egen färg', { exact: true });
   await customColor.fill('#e01070');
@@ -109,6 +112,16 @@ test('English default, saved Swedish language, capture menu and staged startup s
   await expect(customColor).toHaveCount(0);
   await selectionColor.click(); await page.getByRole('option', { name: 'Egen färg', exact: true }).click();
   await expect(customColor).toHaveValue('#e01070');
+  const opacity = page.getByRole('slider', { name: 'Markeringens opacitet', exact: true });
+  await expect(opacity).toHaveValue('55');
+  await opacity.fill('0');
+  await expect.poll(() => page.evaluate(() => (window as any).settingsHost.writes.at(-1)?.captureSelectionOpacity)).toBe(0);
+  await expect(opacity).toHaveAttribute('aria-valuetext', '0%');
+  const dimensions = page.getByRole('switch', { name: 'Visa mått', exact: true });
+  await expect(dimensions).toBeChecked();
+  await dimensions.uncheck();
+  await expect.poll(() => page.evaluate(() => (window as any).settingsHost.writes.at(-1)?.captureShowDimensions)).toBe(false);
+  await expect(dimensions).not.toBeChecked();
   await page.setViewportSize({width:740,height:840});await page.evaluate(()=>{document.documentElement.dataset.theme='dark';});
   await page.screenshot({path:'.impeccable/review/settings-capture-sv-dark.png'});
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
