@@ -59,7 +59,7 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
   const [retentionDraft, setRetentionDraft] = useState(String(settings.retentionDays ?? 30));
   const [retentionBusy, setRetentionBusy] = useState(false);
   const [section, setSection] = useState<'general' | 'capture' | 'history'>('general');
-  const [recording, setRecording] = useState<'panel' | 'capture' | null>(null);
+  const [recording, setRecording] = useState<'panel' | 'capture' | 'ocr' | null>(null);
   const [recordingReady, setRecordingReady] = useState(!desktop);
   const recordingRef = useRef(recording); recordingRef.current = recording;
   const recordingQueue = useRef(Promise.resolve());
@@ -219,7 +219,7 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
     // The settings in hand still say Win+V; say otherwise explicitly so it is not switched back on.
     if (await apply({ shortcut, winV: false })) await chooseWinV(false, true);
   }
-  async function finishRecording(target: 'panel' | 'capture', combo: string) {
+  async function finishRecording(target: NonNullable<typeof recording>, combo: string) {
     if (recordingRef.current !== target) return;
     let shortcut: string;
     try { shortcut = target === 'panel' ? normalizeShortcut(combo) : normalizeCaptureShortcut(combo); }
@@ -229,17 +229,19 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
     try {
       await recordingQueue.current;
       await suspendCaptureShortcut(false);
-      await (target === 'panel' ? chooseShortcut(shortcut) : chooseCapture(shortcut));
+      if (target === 'panel') await chooseShortcut(shortcut);
+      else if (target === 'capture') await chooseCapture(shortcut);
+      else await apply({ ocrShortcut: shortcut });
     } catch (cause) { setError(String(cause)); }
   }
   const finishRecordingRef = useRef(finishRecording); finishRecordingRef.current = finishRecording;
-  function record(target: 'panel' | 'capture', event: React.KeyboardEvent) {
+  function record(target: NonNullable<typeof recording>, event: React.KeyboardEvent) {
     if (recording !== target) return;
     event.preventDefault(); event.stopPropagation();
     if (event.key === 'Escape') { setRecording(null); return; }
     if (!recordingReady) return;
     if (['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) return;
-    const key = target === 'capture' && event.key === 'PrintScreen' ? 'PrintScreen' : event.key.toUpperCase();
+    const key = target !== 'panel' && event.key === 'PrintScreen' ? 'PrintScreen' : event.key.toUpperCase();
     const combo = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Super', key].filter(Boolean).join('+');
     void finishRecording(target, combo);
   }
@@ -310,6 +312,10 @@ export default function Settings({ library, act, deleteClips }: { library: Libra
       </div></div>
       {settings.captureShortcut === 'Shift+Super+S' && <p>{t("Win+Shift+S takes screenshots in Copyloom. Win+S and Win+V are unchanged.")}</p>}
       <CaptureWarning selected={pendingCapture ?? settings.captureShortcut ?? null} saved={settings.captureShortcut ?? null} recording={!!recording} onBlocked={blocked} />
+      <div className="setting-row"><div><label id="ocr-shortcut-label">{t("Copy text from screen (OCR)")}</label><p>{t("Select an area to copy its text.")}</p></div><div className="shortcut-controls">
+        <button className={`shortcut-recorder${recording === 'ocr' ? ' recording' : ''}`} aria-labelledby="ocr-shortcut-label" disabled={captureBusy} onClick={() => setRecording('ocr')} onBlur={() => setRecording(current => current === 'ocr' ? null : current)} onKeyDown={event => record('ocr', event)}>{recording === 'ocr' ? recordingReady ? t("Press your key…") : t("Working…") : captureLabel(settings.ocrShortcut)}</button>
+        {settings.ocrShortcut && <button className="text-button" disabled={captureBusy} aria-label={t("Turn off screen text shortcut")} onClick={() => void apply({ ocrShortcut: null })}>{t("Turn off")}</button>}
+      </div></div>
       <div className="setting-row"><label htmlFor="capture-magnifier">{t("Magnifier")}</label>
         <Select id="capture-magnifier" label={t("Magnifier")} disabled={captureBusy} value={settings.captureMagnifier ?? 'always'} onChange={value => void apply({ captureMagnifier: value as CaptureVisibility, captureGuides })} options={captureVisibilityOptions} />
       </div>

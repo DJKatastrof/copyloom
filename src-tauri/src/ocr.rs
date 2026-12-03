@@ -6,7 +6,17 @@ const FAILED: &str = "The text in the image could not be read.";
 
 /// Lines in reading order, separated by CRLF; empty when the image holds no text.
 pub fn recognize(png: &[u8]) -> Result<String, String> {
-    let mut image = crate::platform::decode_clip_image(png)?;
+    recognize_image(crate::platform::decode_clip_image(png)?)
+}
+
+pub fn copy_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("No text was found in the image.".into());
+    }
+    crate::platform::write_text(text)
+}
+
+pub fn recognize_image(mut image: image::RgbaImage) -> Result<String, String> {
     let max = OcrEngine::MaxImageDimension().map_err(|_| FAILED)?.max(1);
     if image.width() > max || image.height() > max {
         let scale = f64::from(max) / f64::from(image.width().max(image.height()));
@@ -77,6 +87,14 @@ mod tests {
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(lines.len(), 2, "{text:?}");
         assert!(lines[0].contains("Copyloom") && lines[1].contains("2026"), "{text:?}");
+    }
+
+    #[test]
+    fn reads_cropped_screen_pixels_without_encoding_them() {
+        let png = render(&["Screen text 2026"], false);
+        let image = crate::platform::decode_clip_image(&png).unwrap();
+        let area = image::imageops::crop_imm(&image, 20, 20, 420, 80).to_image();
+        assert!(recognize_image(area).unwrap().contains("2026"));
     }
 
     #[test]

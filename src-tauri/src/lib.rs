@@ -66,7 +66,6 @@ pub struct RuntimeState {
     shortcut_recording: AtomicBool,
     shortcut_change: Mutex<()>,
     shortcut_held: AtomicBool,
-    capture_shortcut_held: AtomicBool,
     #[cfg(windows)]
     key_helper: Mutex<Option<key_helper::Helper>>,
     storage: Mutex<Option<storage::Storage>>,
@@ -172,18 +171,28 @@ async fn restart_explorer(app: tauri::AppHandle) -> Result<win_v::Status, String
     }).await.map_err(|_| lock_error())?
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode { Image, Text }
+
 fn register_capture_shortcut(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
+    register_area_shortcut(app, shortcut, CaptureMode::Image)
+}
+
+fn register_area_shortcut(app: &tauri::AppHandle, shortcut: &str, mode: CaptureMode) -> Result<(), String> {
     #[cfg(windows)] {
-        if shortcut == capture_settings::WIN_SHIFT_S { return key_helper::set_capture(app, true); }
+        if mode == CaptureMode::Image && shortcut == capture_settings::WIN_SHIFT_S { return key_helper::set_capture(app, true); }
         capture_settings::ensure_available(shortcut, capture_settings::print_screen_enabled().unwrap_or(None))?;
-        app.state::<RuntimeState>().capture_shortcut_held.store(false,Ordering::SeqCst);
-        app.global_shortcut().on_shortcut(shortcut, |app, _, event| {
+        let held = AtomicBool::new(false);
+        app.global_shortcut().on_shortcut(shortcut, move |app, _, event| {
             let state=app.state::<RuntimeState>();
-            if event.state==ShortcutState::Released { state.capture_shortcut_held.store(false,Ordering::SeqCst); }
-            else if !state.shortcut_recording.load(Ordering::SeqCst) && !state.capture_shortcut_held.swap(true,Ordering::SeqCst) { screenshot::start(app); }
-        }).map_err(|_| "The screenshot key is in use. Choose another key or release it in Greenshot or Snipping Tool.".into())
+            if event.state==ShortcutState::Released { held.store(false,Ordering::SeqCst); }
+            else if !state.shortcut_recording.load(Ordering::SeqCst) && !held.swap(true,Ordering::SeqCst) { screenshot::start_capture(app, mode); }
+        }).map_err(|_| match mode {
+            CaptureMode::Image => "The screenshot key is in use. Choose another key or release it in Greenshot or Snipping Tool.",
+            CaptureMode::Text => "The screen text shortcut is in use. Choose another key.",
+        }.into())
     }
-    #[cfg(not(windows))] { let _=(app,shortcut); Err("Screenshots are only available on Windows.".into()) }
+    #[cfg(not(windows))] { let _=(app,shortcut,mode); Err("Screenshots are only available on Windows.".into()) }
 }
 
 fn capture_shortcut_registered(app: &tauri::AppHandle, shortcut: &str) -> bool {
@@ -197,6 +206,13 @@ fn unregister_capture_shortcut(app: &tauri::AppHandle, shortcut: &str) -> Result
     if shortcut == capture_settings::WIN_SHIFT_S { return key_helper::set_capture(app, false); }
     if app.global_shortcut().is_registered(shortcut) { app.global_shortcut().unregister(shortcut).map_err(|error| error.to_string())?; }
     Ok(())
+}
+
+fn area_shortcuts(settings: &library::Settings) -> [(CaptureMode, Option<&str>); 2] {
+    [
+        (CaptureMode::Image, settings.capture_shortcut.as_deref()),
+        (CaptureMode::Text, settings.ocr_shortcut.as_deref()),
+    ]
 }
 
 fn panel_shortcut_allowed(recording:bool,library_focused:bool)->bool { !recording && !library_focused }
@@ -217,19 +233,27 @@ fn set_shortcut_recording(app:&tauri::AppHandle,recording:bool)->Result<(),Strin
     #[cfg(windows)]
     if recording { key_helper::set_recording(app, true)?; }
     state.shortcut_recording.store(recording,Ordering::SeqCst);
-    state.shortcut_held.store(false,Ordering::SeqCst); state.capture_shortcut_held.store(false,Ordering::SeqCst);
+    state.shortcut_held.store(false,Ordering::SeqCst);
     if recording {
         for key in std::iter::once(settings.shortcut.as_str()).chain(settings.win_v.then_some(win_v::SHORTCUT)) {
             if app.global_shortcut().is_registered(key) { app.global_shortcut().unregister(key).map_err(|e|e.to_string())?; }
         }
-        if let Some(key) = &settings.capture_shortcut { unregister_capture_shortcut(app, key)?; }
+        for (_, key) in area_shortcuts(&settings) {
+            if let Some(key) = key { unregister_capture_shortcut(app, key)?; }
+        }
     } else {
-        if !app.global_shortcut().is_registered(settings.shortcut.as_str()) { register_shortcut(app,&settings.shortcut)?; }
+        let mut result = Ok(());
+        if !app.global_shortcut().is_registered(settings.shortcut.as_str()) { result = register_shortcut(app,&settings.shortcut); }
         sync_win_v(app,&settings);
-        if let Some(key)=settings.capture_shortcut { if !capture_shortcut_registered(app, &key) { register_capture_shortcut(app,&key)?; } }
+        for (mode, key) in area_shortcuts(&settings) {
+            if let Some(key) = key.filter(|key| !capture_shortcut_registered(app, key)) {
+                result = result.and(register_area_shortcut(app, key, mode));
+            }
+        }
         // After re-registration, so a helper still needed for Win+Shift+S is not restarted.
         #[cfg(windows)]
-        key_helper::set_recording(app, false)?;
+        { result = result.and(key_helper::set_recording(app, false)); }
+        return result;
     }
     Ok(())
 }
@@ -331,7 +355,6 @@ fn apply_core(app: &tauri::AppHandle, mut action: Action, captured: bool) -> Res
     let mut next = library.clone();
     next.apply(action.clone())?;
     let old_shortcut = library.settings.shortcut.clone();
-    let old_capture = library.settings.capture_shortcut.clone();
     if let Action::SetSettings { settings } = &action {
         let path = startup::config_dir(app)?.join("preferences.json");
         let recording=state.shortcut_recording.load(Ordering::SeqCst);
@@ -343,42 +366,41 @@ fn apply_core(app: &tauri::AppHandle, mut action: Action, captured: bool) -> Res
                 return Err("Couldn't replace the old shortcut.".into());
             }
         }
-        if !recording && settings.capture_shortcut != old_capture {
-            if let Some(key) = &settings.capture_shortcut {
-                if let Err(error) = register_capture_shortcut(app,key) {
-                    if settings.shortcut != old_shortcut { let _=app.global_shortcut().unregister(settings.shortcut.as_str()); let _=register_shortcut(app,&old_shortcut); }
-                    return Err(error);
+        let changes = area_shortcuts(&library.settings).into_iter().zip(area_shortcuts(settings))
+            .filter(|((_, old), (_, new))| old != new).collect::<Vec<_>>();
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let save = (|| {
+            if !recording {
+                for &((mode, old), _) in &changes {
+                    if let Some(key) = old.filter(|key| capture_shortcut_registered(app, key)) {
+                        unregister_capture_shortcut(app, key)?;
+                        removed.push((mode, key));
+                    }
+                }
+                for &(_, (mode, new)) in &changes {
+                    if let Some(key) = new {
+                        register_area_shortcut(app, key, mode)?;
+                        added.push(key);
+                    }
                 }
             }
-            if let Some(old) = &old_capture {
-                if let Err(mut error) = unregister_capture_shortcut(app, old) {
-                    if let Some(key)=&settings.capture_shortcut {
-                        if let Err(restore) = unregister_capture_shortcut(app, key) { error = format!("{error} {restore}"); }
-                    }
-                    if !capture_shortcut_registered(app, old) {
-                        if let Err(restore) = register_capture_shortcut(app, old) { error = format!("{error} {restore}"); }
-                    }
-                    if settings.shortcut != old_shortcut { let _=app.global_shortcut().unregister(settings.shortcut.as_str()); let _=register_shortcut(app,&old_shortcut); }
-                    return Err(format!("Couldn't replace the old screenshot key. {error}"));
-                }
-            }
-        }
-        if !recording { sync_win_v(app, settings); }
-        if let Err(mut error) = preferences::save(&path, &next) {
-            if !recording && settings.capture_shortcut != old_capture {
-                if let Some(key)=&settings.capture_shortcut {
-                    if let Err(restore) = unregister_capture_shortcut(app, key) { error = format!("{error} {restore}"); }
-                }
-                if let Some(key)=&old_capture {
-                    if let Err(restore) = register_capture_shortcut(app,key) { error = format!("{error} {restore}"); }
-                }
+            preferences::save(&path, &next)
+        })();
+        if let Err(mut error) = save {
+            for key in added {
+                if let Err(restore) = unregister_capture_shortcut(app, key) { error = format!("{error} {restore}"); }
             }
             if !recording && settings.shortcut != old_shortcut {
                 let _ = app.global_shortcut().unregister(settings.shortcut.as_str());
                 let _ = register_shortcut(app, &old_shortcut);
             }
+            for (mode, key) in removed {
+                if let Err(restore) = register_area_shortcut(app, key, mode) { error = format!("{error} {restore}"); }
+            }
             return Err(error);
         }
+        if !recording { sync_win_v(app, settings); }
     } else if !matches!(&action, Action::SetPaused { .. }) {
         state
             .storage
@@ -907,9 +929,7 @@ async fn copy_image_text(app: tauri::AppHandle, id: String) -> Result<(), String
             return Err("The clip no longer exists.".into());
         }
         let png = state.storage.lock().map_err(|_| lock_error())?.as_ref().ok_or("The database is not available.")?.read_media(&id, false)?;
-        let text = ocr::recognize(&png)?;
-        if text.trim().is_empty() { return Err("No text was found in the image.".into()); }
-        platform::write_text(&text)
+        ocr::copy_text(&ocr::recognize(&png)?)
     }).await.map_err(|_| lock_error())?;
     #[cfg(not(windows))]
     { let _ = (app, id); Err("Text recognition is only available in the Windows app.".into()) }
@@ -1181,8 +1201,16 @@ pub fn run() {
                 *startup = Some(match startup.take() { Some(previous) => format!("{} {}", previous, message), None => message });
             }
             if startup::probe_dir().is_none() {
-                let capture = state.library.lock().map_err(|_| lock_error())?.settings.capture_shortcut.clone();
-                if let Some(key)=capture { if let Err(error)=register_capture_shortcut(app.handle(),&key) { let _=app.emit("runtime:error",error.clone()); *state.startup_error.lock().map_err(|_|lock_error())?=Some(error); } }
+                let settings = state.library.lock().map_err(|_| lock_error())?.settings.clone();
+                for (mode, key) in area_shortcuts(&settings) {
+                    if let Some(key) = key {
+                        if let Err(error) = register_area_shortcut(app.handle(), key, mode) {
+                            let _ = app.emit("runtime:error", &error);
+                            let mut pending = state.startup_error.lock().map_err(|_| lock_error())?;
+                            *pending = Some(match pending.take() { Some(previous) => format!("{previous} {error}"), None => error });
+                        }
+                    }
+                }
             }
             startup::mark("shortcut_registered");
             let background = state.library.lock().map_err(|_| lock_error())?.settings.start_minimized;

@@ -89,6 +89,7 @@ mod tests {
         assert!(load(&path).unwrap().is_none());
         let mut library = Library::default();
         library.settings.shortcut = "Ctrl+Shift+Super+V".into();
+        library.settings.ocr_shortcut = Some("Ctrl+Alt+T".into());
         library.settings.theme = "dark".into();
         library.settings.start_minimized = true;
         library.settings.paste_directly = false;
@@ -112,6 +113,7 @@ mod tests {
             .contains("secret-test-content"));
         let restored = load(&path).unwrap().unwrap();
         assert_eq!(restored.settings.shortcut, "Ctrl+Shift+Super+V");
+        assert_eq!(restored.settings.ocr_shortcut.as_deref(), Some("Ctrl+Alt+T"));
         assert!(restored.settings.start_minimized);
         assert!(!restored.settings.paste_directly);
         assert!(restored.settings.keep_categorized);
@@ -136,6 +138,7 @@ mod tests {
         assert!(!prefs.settings.keep_categorized);
         assert!(prefs.settings.paste_directly);
         assert_eq!(prefs.settings.shortcut, "Ctrl+Alt+K");
+        assert!(prefs.settings.ocr_shortcut.is_none());
     }
 
     #[test]

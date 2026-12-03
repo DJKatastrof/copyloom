@@ -15,7 +15,7 @@ use tauri::{Emitter, Manager};
 use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-    UI::WindowsAndMessaging::*,
+    UI::{Input::KeyboardAndMouse::VK_SNAPSHOT, WindowsAndMessaging::*},
 };
 
 pub const ARG: &str = "--keyboard-helper";
@@ -36,19 +36,24 @@ unsafe extern "system" fn keyboard(code: i32, message: WPARAM, data: LPARAM) -> 
     let up = message == WM_KEYUP as usize || message == WM_SYSKEYUP as usize;
     if !down && !up { return CallNextHookEx(std::ptr::null_mut(), code, message, data); }
     let key = (*(data as *const KBDLLHOOKSTRUCT)).vkCode;
-    // Only atomics and a channel send here: Windows drops hooks that answer slowly.
+    if key != u32::from(b'S') && key != u32::from(VK_SNAPSHOT) {
+        return CallNextHookEx(std::ptr::null_mut(), code, message, data);
+    }
+    // Sample on non-modifier keys: the hook runs before the current key updates async state.
+    // A cached modifier could stay held forever if its release event was missed.
+    let modifiers = screenshot_shortcut::Modifiers::snapshot();
     let consumed = HOOK.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(state) = slot.as_mut() else { return false; };
         let window = RECORD_WINDOW.load(Ordering::SeqCst);
         let suspended = window != 0 || !CAPTURE.load(Ordering::SeqCst);
-        let mut consumed = match state.capture.event(key, down, suspended) {
+        let mut consumed = match state.capture.event(key, down, suspended, &modifiers) {
             screenshot_shortcut::Action::Pass => false,
             screenshot_shortcut::Action::Consume => true,
             screenshot_shortcut::Action::Capture => { let _ = state.out.send("capture".into()); true }
         };
         let foreground = window != 0 && GetForegroundWindow() as isize == window;
-        let (taken, shortcut) = state.record.event(key, down, foreground);
+        let (taken, shortcut) = state.record.event(key, down, foreground, &modifiers);
         if let Some(shortcut) = shortcut { let _ = state.out.send(format!("recorded {shortcut}")); }
         consumed |= taken;
         consumed
@@ -66,7 +71,7 @@ pub fn run_helper() -> ! {
         let mut message: MSG = std::mem::zeroed();
         PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
         HOOK.with(|cell| *cell.borrow_mut() = Some(HookState {
-            capture: screenshot_shortcut::Keys::snapshot(), record: shortcut_recorder::Keys::snapshot(), out: out.clone(),
+            capture: screenshot_shortcut::Keys::default(), record: shortcut_recorder::Keys::default(), out: out.clone(),
         }));
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), GetModuleHandleW(std::ptr::null()), 0);
         if hook.is_null() {

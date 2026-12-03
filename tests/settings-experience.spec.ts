@@ -130,6 +130,29 @@ test('English default, saved Swedish language, capture menu and staged startup s
   await expect(page.getByRole('combobox',{name:'Språk',exact:true})).toHaveText('Svenska');
 });
 
+test('selection opacity uses the full slider width at both ends', async ({ page }) => {
+  await host(page);
+  await capture(page).click();
+  const slider = page.getByRole('slider', { name: 'Selection opacity', exact: true });
+  const { width, height } = (await slider.boundingBox())!;
+  const y = height / 2;
+  const savedOpacity = () => page.evaluate(() => (window as any).settingsHost.writes.at(-1)?.captureSelectionOpacity);
+
+  await slider.click({ position: { x: 1, y } });
+  await expect.poll(savedOpacity).toBe(0);
+  await expect(slider).toHaveAttribute('aria-valuetext', '0%');
+  // Just past the thumb at either end, a track click must move it inward.
+  await slider.click({ position: { x: 19, y } });
+  await expect.poll(savedOpacity).toBeGreaterThan(0);
+  await slider.click({ position: { x: width - 2, y } });
+  await expect.poll(savedOpacity).toBe(100);
+  await expect(slider).toHaveAttribute('aria-valuetext', '100%');
+  await slider.click({ position: { x: width - 19, y } });
+  await expect.poll(savedOpacity).toBeLessThan(100);
+  await slider.press('Home');
+  await expect.poll(savedOpacity).toBe(0);
+});
+
 test('changing language leaves copied content untouched',async({page})=>{
   await page.goto('/');await page.getByRole('button',{name:'Add text',exact:true}).first().click();
   await page.getByRole('textbox',{name:'Add a clip'}).fill('Inställningar – mina egna ord');

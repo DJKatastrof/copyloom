@@ -274,7 +274,7 @@ input, textarea, [contenteditable="true"] { user-select: text; }
 .settings-content .setting-row > .select-control { width: 224px; }
 .capture-color-picker { width: 64px; height: 36px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); cursor: pointer; }
 .percent-control { display: flex; align-items: center; gap: 12px; width: 224px; max-width: 100%; }
-.percent-control input { min-width: 0; flex: 1; margin: 0; accent-color: var(--control-accent, var(--accent)); }
+.percent-control input { min-width: 0; flex: 1; margin: 0; padding: 0; border: 0; background: transparent; accent-color: var(--control-accent, var(--accent)); }
 .percent-control output { min-width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
 .settings-content .setting-row p { margin-top: 4px; font-size: 12px; line-height: 1.55; }
 .settings-content .setting-row label { font-size: 13px; }

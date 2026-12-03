@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.47 – 2026-12-03
+
+- Fixed Shift+S incorrectly starting a screenshot when Win+Shift+S is selected and a Windows-key release event was missed. Screenshot detection and shortcut recording now check the current modifier state instead of relying on cached key events.
+- Screen text has its own configurable shortcut, separate from the screenshot shortcut.
+- Shortcut recording explains that Windows reserves F12 instead of saving a shortcut that cannot be activated.
+
+## 0.1.46 – 2026-11-30
+
+- Hold Delete in the clip list to remove successive clips. Use Shift with the Up or Down arrow to select a range and delete it with one confirmation.
+- The selection opacity slider reaches the left edge at 0% and the right edge at 100%. The magnifier size slider also uses the full track.
+
 ## 0.1.45 – 2026-11-30
 
 - Screen capture reuses the magnifier's outline and samples each magnified pixel once, reducing redraw work as you move the mouse.

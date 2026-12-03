@@ -86,6 +86,50 @@ test('multiple selection and confirmed deletion', async ({ page }) => {
   await expect(page.locator('.clip-row')).toHaveCount(4);
 });
 
+test('holding Delete follows the focused clips in list order and stops on release', async ({ page }) => {
+  await page.goto('/'); await loadSamples(page);
+  const rows = page.locator('.clip-row');
+  const ids = await rows.evaluateAll(items => items.map(item => item.getAttribute('data-clip-id')));
+  await rows.nth(1).click();
+  await page.keyboard.down('Delete');
+  await expect(rows.nth(1)).toHaveAttribute('data-clip-id', ids[2]!);
+  await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.down('Delete');
+  await expect(rows.nth(1)).toHaveAttribute('data-clip-id', ids[3]!);
+  await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.down('Delete');
+  await page.keyboard.up('Delete');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first()).toHaveAttribute('data-clip-id', ids[0]!);
+  await expect(rows.nth(1)).toHaveAttribute('data-clip-id', ids[4]!);
+  await page.keyboard.press('Control+z');
+  await expect(rows.nth(1)).toHaveAttribute('data-clip-id', ids[3]!);
+});
+
+test('Shift and arrows select a range for one confirmed deletion', async ({ page }) => {
+  await page.goto('/'); await loadSamples(page);
+  const rows = page.locator('.clip-row');
+  await rows.nth(1).click();
+  await page.keyboard.down('Shift');
+  await page.keyboard.down('ArrowDown');
+  await page.keyboard.down('ArrowDown');
+  await page.keyboard.up('ArrowDown');
+  await expect(page.locator('.clip-row.checked')).toHaveCount(3);
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.up('Shift');
+  await expect(page.locator('.clip-row.checked')).toHaveCount(2);
+  await page.keyboard.down('Delete');
+  const dialog = page.getByRole('dialog', { name: 'Delete 2 clips?' });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.down('Delete');
+  await expect(rows).toHaveCount(6);
+  await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(rows).toHaveCount(4);
+  await page.keyboard.down('Delete');
+  await page.keyboard.up('Delete');
+  await expect(rows).toHaveCount(4);
+});
+
 test('deleted clips come back with Undo and Ctrl+Z, but not from a text field', async ({ page }) => {
   await page.goto('/'); await loadSamples(page);
   await page.getByRole('button', { name: 'Show Violett', exact: true }).click();

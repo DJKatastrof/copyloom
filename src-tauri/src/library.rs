@@ -114,6 +114,8 @@ pub struct Settings {
     pub shortcut: String,
     #[serde(default)]
     pub capture_shortcut: Option<String>,
+    #[serde(default)]
+    pub ocr_shortcut: Option<String>,
     pub retention_days: Option<u32>,
     #[serde(default)]
     pub keep_categorized: bool,
@@ -176,6 +178,7 @@ impl Default for Settings {
         Self {
             shortcut: "Ctrl+Shift+V".into(),
             capture_shortcut: None,
+            ocr_shortcut: None,
             retention_days: Some(30),
             keep_categorized: false,
             theme: "system".into(),
@@ -543,6 +546,24 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if let Some(capture) = &settings.capture_shortcut {
         validate_capture_shortcut(capture)?;
         if capture == &settings.shortcut || (settings.win_v && capture == "Super+V") { return Err("The panel and screenshot need different shortcuts.".into()); }
+    }
+    if let Some(ocr) = &settings.ocr_shortcut {
+        validate_capture_shortcut(ocr)?;
+        let canonical = |key: &str| {
+            let mut parts: Vec<_> = key.split('+').collect();
+            parts.sort_unstable();
+            parts.join("+")
+        };
+        let ocr = canonical(ocr);
+        if ocr == canonical(&settings.shortcut)
+            || settings.capture_shortcut.as_deref().is_some_and(|capture| ocr == canonical(capture))
+            || (settings.win_v && ocr == canonical("Super+V"))
+        {
+            return Err("Choose a different shortcut for screen text, screenshots, and the panel.".into());
+        }
+        if ocr == canonical(crate::capture_settings::WIN_SHIFT_S) {
+            return Err("Win+Shift+S is reserved for screenshots. Choose another key for screen text.".into());
+        }
     }
     if settings.retention_days.is_some_and(|n| n == 0 || n > 36500) {
         return Err("Choose 1–36,500 days or keep forever.".into());

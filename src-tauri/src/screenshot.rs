@@ -4,12 +4,17 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader:
 use tauri::{Emitter, Manager};
 use windows_sys::Win32::UI::Controls::{MEASUREITEMSTRUCT, DRAWITEMSTRUCT, ODT_MENU, ODS_SELECTED};
 use crate::library::{parse_capture_color, CaptureSelectionColor, CaptureVisibility, MagnifierShape, MagnifierSize};
+use crate::CaptureMode;
 const CANCEL_CAPTURE:u32=WM_APP+44;
 static CANCEL:AtomicBool=AtomicBool::new(false);
 static THREAD:AtomicU32=AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn active() -> bool { ACTIVE.load(Ordering::SeqCst) }
 pub fn start(app: &tauri::AppHandle) {
+    start_capture(app, CaptureMode::Image);
+}
+
+pub(super) fn start_capture(app: &tauri::AppHandle, mode: CaptureMode) {
     if ACTIVE.swap(true, Ordering::SeqCst) {
         CANCEL.store(true,Ordering::SeqCst);
         let id=THREAD.load(Ordering::SeqCst);
@@ -20,7 +25,7 @@ pub fn start(app: &tauri::AppHandle) {
     let app = app.clone();
     let failed = app.clone();
     if let Err(error) = std::thread::Builder::new().name("copyloom-capture".into()).spawn(move || {
-        let result = unsafe { capture(&app) };
+        let result = unsafe { capture(&app, mode) };
         ACTIVE.store(false, Ordering::SeqCst);
         if let Err(error) = result { let _ = app.emit("runtime:error", error); }
     }) { ACTIVE.store(false, Ordering::SeqCst); let _ = failed.emit("runtime:error", error.to_string()); }
@@ -651,7 +656,7 @@ unsafe fn dispatch_capture_message(hwnd:HWND,state:*mut Overlay,message:&MSG) {
         (*state).result=None; (*state).closing=true; DestroyWindow(hwnd);
     } else { TranslateMessage(message); DispatchMessageW(message); }
 }
-unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
+unsafe fn capture(app: &tauri::AppHandle, mode: CaptureMode)->Result<(),String> {
     let id=windows_sys::Win32::System::Threading::GetCurrentThreadId();
     let mut queued:MSG=std::mem::zeroed(); PeekMessageW(&mut queued,null_mut(),0,0,PM_NOREMOVE);
     THREAD.store(id,Ordering::SeqCst);
@@ -673,7 +678,10 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
     if success==0 { return Err("Windows couldn't read the screenshot.".into()); }
     GdiFlush(); // Complete the desktop blit before its DIB memory is read for the final crop.
     let settings=app.state::<crate::RuntimeState>().library.lock().map_err(|_|crate::lock_error())?.settings.clone();
-    let behavior=settings.capture_behavior.as_deref().unwrap_or(if settings.edit_after_capture { "edit" } else { "copy" });
+    let behavior = match mode {
+        CaptureMode::Image => settings.capture_behavior.as_deref().unwrap_or(if settings.edit_after_capture { "edit" } else { "copy" }),
+        CaptureMode::Text => "copy",
+    };
     let guide_visibility = settings.capture_guides.unwrap_or(match settings.capture_magnifier {
         CaptureVisibility::HoldCtrl => CaptureVisibility::HoldCtrl,
         _ => CaptureVisibility::Off,
@@ -707,6 +715,11 @@ unsafe fn capture(app: &tauri::AppHandle)->Result<(),String> {
     for row in rect.top..rect.bottom { for col in rect.left..rect.right { let i=(row as usize*w as usize+col as usize)*4; rgba.extend_from_slice(&[pixels[i+2],pixels[i+1],pixels[i],255]); } }
     let action=state.action;
     drop(state); // Free full desktop buffers before encoding / storing the selected area.
+    if mode == CaptureMode::Text {
+        let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+            .ok_or("Couldn't capture the screen area.")?;
+        return crate::ocr::copy_text(&crate::ocr::recognize_image(image)?);
+    }
     let png=crate::platform::encode_png(&arboard::ImageData {width,height,bytes:std::borrow::Cow::Borrowed(&rgba)})?;
     let mut clip=crate::library::Clip::captured(crate::platform::png_content(&png)?); clip.source_app=source_path.as_deref().and_then(crate::source_app::from_path);
     if settings.language != "sv" { clip.title="Copied image".into(); }

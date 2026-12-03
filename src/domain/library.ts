@@ -29,6 +29,7 @@ export type CaptureVisibility = 'always' | 'holdCtrl' | 'off';
 export interface Settings {
   shortcut: string;
   captureShortcut?: string | null;
+  ocrShortcut?: string | null;
   retentionDays: number | null;
   keepCategorized?: boolean;
   theme: Theme;
@@ -156,12 +157,17 @@ export function validateSettings(settings: Settings): Settings {
   const shortcut = normalizeShortcut(settings.shortcut);
   const captureShortcut = settings.captureShortcut ? normalizeCaptureShortcut(settings.captureShortcut) : null;
   if (captureShortcut === shortcut || (settings.winV && captureShortcut === 'Super+V')) throw new Error('The panel and screenshot need different shortcuts.');
+  const ocrShortcut = settings.ocrShortcut ? normalizeCaptureShortcut(settings.ocrShortcut) : null;
+  if (ocrShortcut && (ocrShortcut === shortcut || ocrShortcut === captureShortcut || (settings.winV && ocrShortcut === 'Super+V'))) {
+    throw new Error('Choose a different shortcut for screen text, screenshots, and the panel.');
+  }
+  if (ocrShortcut === 'Shift+Super+S') throw new Error('Win+Shift+S is reserved for screenshots. Choose another key for screen text.');
   if (settings.retentionDays !== null && (!Number.isInteger(settings.retentionDays) || settings.retentionDays < 1 || settings.retentionDays > 36500)) {
     throw new Error('Choose a whole number of days between 1 and 36,500, or keep forever.');
   }
   if (settings.startMinimized !== undefined && typeof settings.startMinimized !== 'boolean') throw new Error('Invalid startup setting.');
   if (!['system', 'light', 'dark'].includes(settings.theme)) throw new Error('Invalid theme.');
-  return { ...settings, shortcut, captureShortcut };
+  return { ...settings, shortcut, captureShortcut, ocrShortcut };
 }
 
 export function expiredClips(library: Library, now: number, days = library.settings.retentionDays, keepCategorized = library.settings.keepCategorized ?? false): Clip[] {

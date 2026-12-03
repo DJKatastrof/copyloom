@@ -242,25 +242,29 @@ export default function App() {
 
   // Keyboard focus follows the active clip when it moves by arrow key or after a deletion.
   const pendingFocus = useRef<string | null>(null);
+  // Windows sends repeated keydowns while Delete is held. Only follow the row chosen by the preceding deletion.
+  const nextHeldDeleteId = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (pendingFocus.current && pendingFocus.current === activeId && focusClip(activeId)) pendingFocus.current = null;
   }, [clips, activeId]);
-  const deleteSelected = useCallback(async (ids: string[]) => {
+  const deleteSelected = useCallback(async (ids: string[], followDeleteKey = false) => {
     if (!ids.length || deletePending.current) return false;
     deletePending.current = true;
     const removed = new Set(ids);
     const activeWasRemoved = activeId !== null && removed.has(activeId);
     const index = listed.findIndex(clip => removed.has(clip.id));
     const next = listed.slice(index + 1).find(clip => !removed.has(clip.id)) ?? listed.slice(0, Math.max(0, index)).reverse().find(clip => !removed.has(clip.id));
+    nextHeldDeleteId.current = followDeleteKey ? next?.id ?? null : null;
     const focusedCard = document.activeElement?.closest('.clip-row')?.getAttribute('data-clip-id');
     try {
       if (focusedCard && removed.has(focusedCard)) pendingFocus.current = next?.id ?? null;
-      if (!await act({ type: 'deleteClips', ids })) { pendingFocus.current = null; return false; }
-      const undo = await canUndoDelete().catch(() => false);
-      setNotice({ text: ids.length === 1 ? t("Clip deleted.") : t("{count} clips deleted.", { count: ids.length }), error: false, undo });
+      if (!await act({ type: 'deleteClips', ids })) { pendingFocus.current = null; nextHeldDeleteId.current = null; return false; }
+      if (selectionAnchor.current && removed.has(selectionAnchor.current)) selectionAnchor.current = next?.id ?? null;
       setActiveId(current => activeWasRemoved || (current && removed.has(current)) ? next?.id ?? null : current);
       setChecked(current => new Set([...current].filter(id => !removed.has(id))));
       if (focusedCard && removed.has(focusedCard) && !next) quickPanelRef.current?.focus();
+      const undo = await canUndoDelete().catch(() => false);
+      setNotice({ text: ids.length === 1 ? t("Clip deleted.") : t("{count} clips deleted.", { count: ids.length }), error: false, undo });
       return true;
     } finally { deletePending.current = false; }
   }, [act, listed, activeId]);
@@ -281,12 +285,21 @@ export default function App() {
     catch (cause) { setNotice({ text: t('Could not copy. Try again. {error}', { error: message(typeof cause === 'string' ? cause : (cause as Error).message) }), error: true }); }
   }, [act, view]);
 
-  function moveActive(step: number) {
+  function selectRange(id: string, additive: boolean) {
+    const anchor = selectionAnchor.current ?? activeId ?? id;
+    const start = listed.findIndex(clip => clip.id === anchor), end = listed.findIndex(clip => clip.id === id);
+    const range = start < 0 || end < 0 ? [id] : listed.slice(Math.min(start, end), Math.max(start, end) + 1).map(clip => clip.id);
+    selectionAnchor.current = start < 0 ? id : anchor;
+    setChecked(new Set([...(additive ? checked : []), ...range]));
+    setActiveId(id);
+  }
+  function moveActive(step: number, extend: boolean) {
     if (!listed.length) return;
     const current = listed.findIndex(clip => clip.id === activeId);
     const index = Math.max(0, Math.min(listed.length - 1, current < 0 ? 0 : current + step));
     const clip = listed[index];
-    setActiveId(clip.id); setChecked(new Set()); selectionAnchor.current = clip.id;
+    if (extend) selectRange(clip.id, false);
+    else { setActiveId(clip.id); setChecked(new Set()); selectionAnchor.current = clip.id; }
     listHandle.current?.scrollToIndex(index);
     if (document.activeElement?.closest('.clip-row')) pendingFocus.current = clip.id;
   }
@@ -310,7 +323,9 @@ export default function App() {
   }
 
   useEffect(() => {
+    const stopHeldDelete = () => { nextHeldDeleteId.current = null; };
     const keydown = (event: KeyboardEvent) => {
+      if (!event.repeat) stopHeldDelete();
       if (event.defaultPrevented || renamingId || editingTextId || renamingCategory || pendingRemoval || pendingCategory || categoryMenu || dayMenu || previewId) return;
       const target = event.target as HTMLElement;
       const editing = target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target.isContentEditable;
@@ -328,7 +343,9 @@ export default function App() {
         const ids = checked.size ? [...checked] : activeId ? [activeId] : [];
         if (ids.length) {
           event.preventDefault();
-          if (!event.repeat) void remove(ids);
+          if (event.key === 'Delete' && ids.length === 1) {
+            if (!event.repeat || nextHeldDeleteId.current === ids[0]) void deleteSelected(ids, true);
+          } else if (!event.repeat) void remove(ids);
         }
         return;
       }
@@ -343,14 +360,22 @@ export default function App() {
       if (page !== 'clips' || composer || (editing && target !== searchRef.current)) return;
       const panel = view === 'panel';
       if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !event.altKey) {
-        event.preventDefault(); moveActive(event.key === 'ArrowDown' ? 1 : -1); return;
+        event.preventDefault(); moveActive(event.key === 'ArrowDown' ? 1 : -1, event.shiftKey && !editing); return;
       }
       if (event.key === 'Enter' && (target === searchRef.current || target === quickPanelRef.current || onClip) && listed.length) { event.preventDefault(); void reuse(clips.find(clip => clip.id === activeId) ?? listed[0], event.shiftKey); return; }
       if (event.key === ' ' && !event.ctrlKey && !event.altKey && (onClip || target === quickPanelRef.current)) { if (openPreview(activeId)) event.preventDefault(); return; }
       if (panel && (target === quickPanelRef.current || onClip) && event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.altKey && !event.metaKey) { event.preventDefault(); searchRef.current?.focus(); setQuery(current => current + event.key); }
     };
     document.addEventListener('keydown', keydown);
-    return () => document.removeEventListener('keydown', keydown);
+    document.addEventListener('keyup', stopHeldDelete, true);
+    document.addEventListener('pointerdown', stopHeldDelete, true);
+    window.addEventListener('blur', stopHeldDelete);
+    return () => {
+      document.removeEventListener('keydown', keydown);
+      document.removeEventListener('keyup', stopHeldDelete, true);
+      document.removeEventListener('pointerdown', stopHeldDelete, true);
+      window.removeEventListener('blur', stopHeldDelete);
+    };
   }, [activeId, clips, listed, composer, library.settings.shortcut, reuse, undo, switchView, dismissPanel, view, page, checked, addingCategory, deleteSelected, renamingId, editingTextId, renamingCategory, pendingRemoval, pendingCategory, categoryMenu, dayMenu, previewId, query]);
 
   function chooseFilter(next: string) { selectionAnchor.current = null; setFilter(next); setPage('clips'); setChecked(new Set()); setActiveId(null); setSort('newest'); }
@@ -429,13 +454,8 @@ export default function App() {
 
   function selectClip(id: string, event: React.MouseEvent) {
     const multiple = event.ctrlKey || event.metaKey;
-    if (event.shiftKey) {
-      const anchor = selectionAnchor.current ?? activeId ?? id;
-      const start = listed.findIndex(clip => clip.id === anchor), end = listed.findIndex(clip => clip.id === id);
-      const range = start < 0 ? [id] : listed.slice(Math.min(start, end), Math.max(start, end) + 1).map(clip => clip.id);
-      setChecked(new Set([...(multiple ? checked : []), ...range]));
-      selectionAnchor.current = anchor;
-    } else if (multiple) {
+    if (event.shiftKey) { selectRange(id, multiple); return; }
+    if (multiple) {
       const next = new Set(checked.size ? checked : activeId ? [activeId] : []);
       if (next.has(id)) next.delete(id); else next.add(id);
       setChecked(next); selectionAnchor.current = id;
