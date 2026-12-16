@@ -44,6 +44,13 @@
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CopyloomCloseRunningApp "$INSTDIR\${MAINBINARYNAME}.exe"
   !insertmacro CopyloomCloseOtherCopies
+  ; Uninstalling (not updating) removes the logon task and Run entry while the exe still exists.
+  ${If} $UpdateMode <> 1
+    Push $0
+    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-autostart'
+    Pop $0
+    Pop $0
+  ${EndIf}
 !macroend
 ; Preserve the user's enabled/disabled choice while replacing an obsolete path.
 !macro CopyloomRepairAutostart registryKey executablePath

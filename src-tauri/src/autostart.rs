@@ -50,6 +50,18 @@ mod registry {
 
     pub fn read(subkey: &str) -> Result<Option<String>, String> { read_value(HKEY_CURRENT_USER, subkey, "Copyloom") }
 
+    /// Task Manager's Startup apps switch for the Run entry.
+    pub const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    /// True when Task Manager has the Run entry switched off: an odd first byte (2 = on, 3 = off).
+    pub fn switched_off(subkey: &str) -> Result<bool, String> {
+        let (subkey, name) = (wide(subkey), wide("Copyloom"));
+        let mut data = [0u8; 12]; let mut bytes = data.len() as u32;
+        let result = unsafe { RegGetValueW(HKEY_CURRENT_USER, subkey.as_ptr(), name.as_ptr(), RRF_RT_REG_BINARY, null_mut(), data.as_mut_ptr().cast(), &mut bytes) };
+        if result == ERROR_FILE_NOT_FOUND { return Ok(false); }
+        if result != ERROR_SUCCESS || bytes == 0 { return Err("Couldn't read Windows' startup entries.".into()); }
+        Ok(data[0] & 1 == 1)
+    }
+
     pub fn is_installed(executable: &std::path::Path) -> Result<bool, String> {
         let actual = std::fs::canonicalize(executable).map_err(|_| "Couldn't read the app's path.")?;
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
@@ -139,21 +151,182 @@ mod registry {
     }
 }
 
+/// A per-user Task Scheduler logon task. Windows runs it as soon as the user signs in; Run-key entries
+/// wait until Explorer gets to them, which took minutes on a busy machine. Falls back to the Run key
+/// where policy blocks Task Scheduler.
+#[cfg(windows)]
+mod task {
+    use windows::{core::{Interface, BSTR}, Win32::System::{Com::*, TaskScheduler::*, Variant::VARIANT}};
+    const FAILED: &str = "Windows did not allow the startup setting to change.";
+
+    fn folder() -> Result<ITaskFolder, String> {
+        // Keep the process's multithreaded apartment alive for good, as windows-rs does for WinRT. A
+        // CoInitializeEx/CoUninitialize pair here could end that apartment while OCR uses it on
+        // another thread (it crashed the OCR tests). Threads that already have an apartment keep it.
+        static MTA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        unsafe {
+            if !*MTA.get_or_init(|| CoIncrementMTAUsage().is_ok()) { return Err(FAILED.into()); }
+            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(|_| FAILED)?;
+            let none = VARIANT::default();
+            service.Connect(&none, &none, &none, &none).map_err(|_| FAILED)?;
+            service.GetFolder(&BSTR::from("\\")).map_err(|_| FAILED.into())
+        }
+    }
+
+    /// One task per Windows account; the SID keeps names unique on shared machines.
+    pub fn name(prefix: &str) -> Result<String, String> { Ok(format!("{prefix} {}", user_sid()?)) }
+
+    fn user_sid() -> Result<String, String> {
+        use windows_sys::Win32::{Foundation::{CloseHandle, LocalFree}, Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+        const NO_USER: &str = "Couldn't read your Windows account.";
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return Err(NO_USER.into()); }
+            let mut buffer = vec![0u64; 64]; let mut length = 0;
+            let read = GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut length);
+            CloseHandle(token);
+            if read == 0 { return Err(NO_USER.into()); }
+            let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+            let mut text = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 { return Err(NO_USER.into()); }
+            let length = (0..).take_while(|&index| *text.add(index) != 0).count();
+            let sid = String::from_utf16(std::slice::from_raw_parts(text, length)).map_err(|_| NO_USER);
+            LocalFree(text.cast());
+            Ok(sid?)
+        }
+    }
+
+    fn escape(value: &str) -> String {
+        value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+    }
+
+    pub fn xml(executable: &std::path::Path, sid: &str) -> String {
+        let command = escape(&executable.to_string_lossy());
+        let directory = escape(&executable.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default());
+        let sid = escape(sid);
+        // Priority 4 is a normal process; the default 7 runs below normal. No time limit: the default
+        // 72 hours would end Copyloom in a long session. Batteries must not stop or skip it.
+        format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Author>Copyloom</Author><Description>Starts Copyloom when you sign in. Change it in Copyloom: Settings, General, Start with Windows.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{command}</Command><Arguments>--autostart</Arguments><WorkingDirectory>{directory}</WorkingDirectory></Exec></Actions>
+</Task>"#)
+    }
+
+    /// The registered program, or None without an enabled task.
+    pub fn read(name: &str) -> Result<Option<String>, String> {
+        let folder = folder()?;
+        unsafe {
+            let Ok(task) = folder.GetTask(&BSTR::from(name)) else { return Ok(None) };
+            if !task.Enabled().map_err(|_| FAILED)?.as_bool() { return Ok(None); }
+            let action = task.Definition().and_then(|definition| definition.Actions()).and_then(|actions| actions.get_Item(1)).map_err(|_| FAILED)?;
+            let Ok(exec) = action.cast::<IExecAction>() else { return Ok(None) };
+            let mut path = BSTR::new(); exec.Path(&mut path).map_err(|_| FAILED)?;
+            let mut arguments = BSTR::new(); exec.Arguments(&mut arguments).map_err(|_| FAILED)?;
+            Ok(Some(format!("\"{}\" {}", path, arguments)))
+        }
+    }
+
+    pub fn register(name: &str, executable: &std::path::Path) -> Result<(), String> {
+        let xml = xml(executable, &user_sid()?);
+        let folder = folder()?;
+        let none = VARIANT::default();
+        unsafe { folder.RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none).map_err(|_| FAILED)?; }
+        Ok(())
+    }
+
+    pub fn remove(name: &str) -> Result<(), String> {
+        let folder = folder()?;
+        unsafe {
+            if folder.GetTask(&BSTR::from(name)).is_err() { return Ok(()); }
+            folder.DeleteTask(&BSTR::from(name), 0).map_err(|_| FAILED.into())
+        }
+    }
+}
+
+/// Where the startup setting lives; tests use their own key and task.
+#[cfg(windows)]
+struct Places { run: String, approved: String, task: String }
+
+#[cfg(windows)]
+impl Places {
+    fn windows() -> Result<Self, String> {
+        Ok(Self { run: registry::RUN.into(), approved: registry::APPROVED.into(), task: task::name("Copyloom Autostart")? })
+    }
+
+    fn register(&self, executable: &Path, expected: &str) -> Result<(), String> {
+        task::register(&self.task, executable)?;
+        if task::read(&self.task)?.as_deref() == Some(expected) { return Ok(()); }
+        let _ = task::remove(&self.task);
+        Err("Windows couldn't confirm the startup setting. Try again.".into())
+    }
+
+    fn reconcile(&self, executable: &Path, installed: bool) -> Result<Status, String> {
+        let expected = command(executable)?;
+        // An enabled Run entry for this copy moves to the logon task. It stays where Windows refuses
+        // the task, and when it was switched off in Task Manager, which only knows the Run entry.
+        if let Some(saved) = registry::read(&self.run)?.filter(|value| !value.is_empty()) {
+            if (saved == expected || installed) && !registry::switched_off(&self.approved)? && self.register(executable, &expected).is_ok() {
+                registry::write(&self.run, &expected, false)?;
+            }
+        }
+        match task::read(&self.task) {
+            Ok(Some(saved)) => {
+                let current = saved == expected || (installed && self.register(executable, &expected).is_ok());
+                Ok(Status { enabled: true, current_executable: current })
+            }
+            _ => registry::reconcile(&self.run, &expected, installed),
+        }
+    }
+
+    fn apply(&self, executable: &Path, enabled: bool) -> Result<(), String> {
+        let expected = command(executable)?;
+        if !enabled { task::remove(&self.task)?; return registry::write(&self.run, &expected, false); }
+        match self.register(executable, &expected) {
+            Ok(()) => registry::write(&self.run, &expected, false),
+            // Policy can block Task Scheduler; the Run entry still starts Copyloom, only later.
+            Err(_) => registry::write(&self.run, &expected, true),
+        }
+    }
+}
+
 pub fn status() -> Result<Status, String> {
     #[cfg(windows)] {
-        let expected = command(&std::env::current_exe().map_err(|_| "Couldn't read the app's path.")?)?;
-        registry::reconcile(registry::RUN, &expected, registry::is_installed(&std::env::current_exe().map_err(|_| "Couldn't read the app's path.")?)?)
+        let executable = std::env::current_exe().map_err(|_| "Couldn't read the app's path.")?;
+        Places::windows()?.reconcile(&executable, registry::is_installed(&executable)?)
     }
     #[cfg(not(windows))] { Err("Starting with Windows is only available in the Windows app.".into()) }
 }
 
 pub fn set(enabled: bool) -> Result<Status, String> {
     #[cfg(windows)] {
-        let expected = command(&std::env::current_exe().map_err(|_| "Couldn't read the app's path.")?)?;
-        registry::write(registry::RUN, &expected, enabled)?;
+        Places::windows()?.apply(&std::env::current_exe().map_err(|_| "Couldn't read the app's path.")?, enabled)?;
         status()
     }
     #[cfg(not(windows))] { let _ = enabled; Err("Starting with Windows is only available in the Windows app.".into()) }
+}
+
+/// The uninstaller runs `copyloom.exe --remove-autostart` before it deletes the files.
+pub const REMOVE_ARG: &str = "--remove-autostart";
+pub fn remove() {
+    #[cfg(windows)]
+    if let (Ok(places), Ok(executable)) = (Places::windows(), std::env::current_exe()) { let _ = places.apply(&executable, false); }
 }
 
 #[cfg(test)]
@@ -164,6 +337,57 @@ mod tests {
         assert!(autostart_requested([OsString::from("copyloom.exe"), OsString::from("--background")]));
         assert!(autostart_requested([OsString::from("--autostart")]));
         assert!(!autostart_requested([OsString::from("copyloom.exe"), OsString::from("--background-other")]));
+    }
+    /// Uses its own registry key and a test-named task, never Copyloom's real entries.
+    #[cfg(windows)]
+    #[test]
+    fn run_entry_moves_to_logon_task_and_switches_off_completely() {
+        use windows_sys::Win32::System::Registry::{RegDeleteTreeW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY};
+        let id = uuid::Uuid::new_v4();
+        let places = Places { run: format!("Software\\CopyloomTests\\{id}\\Run"), approved: format!("Software\\CopyloomTests\\{id}\\Approved"), task: format!("CopyloomTests {id}") };
+        struct Cleanup(String, String);
+        impl Drop for Cleanup { fn drop(&mut self) {
+            let _ = task::remove(&self.1);
+            let key: Vec<u16> = format!("Software\\CopyloomTests\\{}", self.0).encode_utf16().chain(Some(0)).collect();
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()); }
+        } }
+        let _cleanup = Cleanup(id.to_string(), places.task.clone());
+        let executable = Path::new("C:\\Program Files\\Copyloom Test & Co\\copyloom.exe");
+        let expected = command(executable).unwrap();
+        let xml = task::xml(executable, "S-1-5-21-1");
+        assert!(xml.contains("<Command>C:\\Program Files\\Copyloom Test &amp; Co\\copyloom.exe</Command>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && xml.contains("<Priority>4</Priority>"));
+
+        // Switched off in Task Manager: left exactly as it is.
+        registry::write(&places.run, &expected, true).unwrap();
+        let off = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (approved, name) = (places.approved.encode_utf16().chain(Some(0)).collect::<Vec<u16>>(), "Copyloom".encode_utf16().chain(Some(0)).collect::<Vec<u16>>());
+        assert_eq!(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, approved.as_ptr(), name.as_ptr(), REG_BINARY, off.as_ptr().cast(), off.len() as u32) }, 0);
+        places.reconcile(executable, false).unwrap();
+        assert_eq!(registry::read(&places.run).unwrap().as_deref(), Some(expected.as_str()));
+        assert_eq!(task::read(&places.task).unwrap(), None);
+
+        // Switched on: the Run entry becomes a logon task.
+        let on = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, approved.as_ptr(), name.as_ptr(), REG_BINARY, on.as_ptr().cast(), on.len() as u32) }, 0);
+        let status = places.reconcile(executable, false).unwrap();
+        assert!(status.enabled && status.current_executable);
+        assert_eq!(task::read(&places.task).unwrap().as_deref(), Some(expected.as_str()));
+        assert_eq!(registry::read(&places.run).unwrap(), None);
+
+        // Another copy sees the setting but does not take it over unless it is the installed app.
+        let other = Path::new("C:\\Elsewhere\\copyloom.exe");
+        let status = places.reconcile(other, false).unwrap();
+        assert!(status.enabled && !status.current_executable);
+        assert!(places.reconcile(other, true).unwrap().current_executable);
+        assert_eq!(task::read(&places.task).unwrap(), Some(command(other).unwrap()));
+
+        places.apply(executable, false).unwrap();
+        assert_eq!(task::read(&places.task).unwrap(), None);
+        assert!(!places.reconcile(executable, false).unwrap().enabled);
+        places.apply(executable, true).unwrap();
+        assert!(places.reconcile(executable, false).unwrap().current_executable);
+        assert_eq!(registry::read(&places.run).unwrap(), None);
     }
     #[cfg(windows)]
     #[test]

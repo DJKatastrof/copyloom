@@ -13,7 +13,7 @@ fn db_error(_: rusqlite::Error) -> String {
     "Couldn't read or save your history. Check the free space and file access. Existing data has not been replaced.".into()
 }
 /// Newest schema this build reads and writes.
-pub const SCHEMA: i64 = 4;
+pub const SCHEMA: i64 = 5;
 /// Key in the hex form SQLCipher statements take; zeroized on drop.
 pub fn key_hex(key: &[u8]) -> Zeroizing<String> {
     use std::fmt::Write;
@@ -60,7 +60,7 @@ impl Storage {
                 "Historiken skapades av en nyare Copyloom-version. Uppdatera appen.".into(),
             );
         }
-        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db_error)?;
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=16777216;").map_err(db_error)?;
         if schema == 0 {
             connection.execute_batch("BEGIN IMMEDIATE;
               CREATE TABLE clips(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, text_content TEXT, image_png BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER, favorite INTEGER NOT NULL, CHECK((text_content IS NULL) != (image_png IS NULL)));
@@ -121,11 +121,54 @@ impl Storage {
             }
             connection.execute_batch("BEGIN IMMEDIATE; ALTER TABLE clips ADD COLUMN custom_title INTEGER NOT NULL DEFAULT 0 CHECK(custom_title IN (0,1)); PRAGMA user_version=4; COMMIT;").map_err(db_error)?;
         }
+        if schema < 5 { Self::move_large_values_last(&connection)?; }
         // List previews, made once from the original. A cache, not part of the schema version: older
         // versions ignore the table, and each picture is deleted together with its clip. 0.1.30–0.1.31
         // kept smaller PNG thumbnails in `thumbnails`; they are replaced.
         connection.execute_batch("CREATE TABLE IF NOT EXISTS list_pictures(clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE, image BLOB NOT NULL); DROP TABLE IF EXISTS thumbnails;").map_err(db_error)?;
         Ok(Self { connection })
+    }
+
+    /// v5: the same clips table with text, HTML and image last. Reading a column stored after a large
+    /// value walks (and decrypts) that value's whole overflow chain, so with image_png in the middle the
+    /// metadata load at startup read every stored image. One transaction; rowids are kept because they
+    /// break ties in the list order. Rows move in small batches so the pages each batch frees are reused
+    /// by the next: the file does not grow and needs no VACUUM afterwards.
+    fn move_large_values_last(connection: &Connection) -> Result<(), String> {
+        // Foreign keys can only be switched outside a transaction; with them on, deleting the old rows
+        // would cascade into memberships, category order and list pictures.
+        connection.execute_batch("PRAGMA foreign_keys=OFF;").map_err(db_error)?;
+        let rebuilt = (|| -> rusqlite::Result<()> {
+            connection.execute_batch("BEGIN IMMEDIATE;
+              CREATE TABLE clips_v5(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER, favorite INTEGER NOT NULL, source_app_id TEXT REFERENCES source_apps(id), custom_title INTEGER NOT NULL DEFAULT 0 CHECK(custom_title IN (0,1)), text_content TEXT, html_content TEXT, image_png BLOB, CHECK((text_content IS NULL) != (image_png IS NULL)));
+              PRAGMA secure_delete=OFF; PRAGMA cache_size=-32768;")?;
+            // Zeroing the freed pages is pointless here: the next batch overwrites them with the same,
+            // still encrypted, content. The larger cache stops the tree's inner pages from being written
+            // to the WAL again for every batch; it halved the time for 300 MB of images (11 s to 6 s).
+            let count: i64 = connection.query_row("SELECT count(*) FROM clips", [], |row| row.get(0))?;
+            loop {
+                let moved = connection.execute("INSERT INTO clips_v5(rowid,id,title,kind,created_at,last_used_at,favorite,source_app_id,custom_title,text_content,html_content,image_png)
+                    SELECT rowid,id,title,kind,created_at,last_used_at,favorite,source_app_id,custom_title,text_content,html_content,image_png FROM clips ORDER BY rowid LIMIT 32", [])?;
+                if moved == 0 { break; }
+                connection.execute("DELETE FROM clips WHERE rowid <= (SELECT max(rowid) FROM clips_v5)", [])?;
+            }
+            connection.execute_batch("PRAGMA secure_delete=ON;
+              DROP TABLE clips;
+              ALTER TABLE clips_v5 RENAME TO clips;
+              CREATE INDEX clips_retention ON clips(favorite,created_at);
+              CREATE INDEX clips_source_app ON clips(source_app_id);")?;
+            let kept: i64 = connection.query_row("SELECT count(*) FROM clips", [], |row| row.get(0))?;
+            let broken: i64 = connection.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))?;
+            if kept != count || broken != 0 { return Err(rusqlite::Error::InvalidQuery); }
+            connection.execute_batch("PRAGMA user_version=5; COMMIT;")
+        })();
+        if rebuilt.is_err() { let _ = connection.execute_batch("ROLLBACK;"); }
+        let _ = connection.execute_batch("PRAGMA secure_delete=ON; PRAGMA cache_size=-2000;");
+        connection.execute_batch("PRAGMA foreign_keys=ON;").map_err(db_error)?;
+        rebuilt.map_err(|_| "Couldn't update the history format. Your history is unchanged.".to_string())?;
+        // Leave a small WAL behind instead of one as large as the history.
+        let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
     }
 
     #[cfg(test)]
@@ -450,7 +493,7 @@ mod tests {
         let db = Storage::open(&path, &key).unwrap(); db.load(&mut restored).unwrap();
         let mut expected = original; expected.title = "Mina servrar".into(); expected.custom_title = true;
         assert_eq!(*restored.clips[0], expected);
-        assert_eq!(db.connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert_eq!(db.connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA);
         let backup = path.with_extension("schema-v3.bak");
         let bytes = std::fs::read(&backup).unwrap(); assert!(!bytes.windows(6).any(|p| p == b"Get-VM"));
         let backup_db = Connection::open(&backup).unwrap();
@@ -511,7 +554,7 @@ mod tests {
         db.connection.execute_batch("ALTER TABLE clips DROP COLUMN custom_title; ALTER TABLE clips DROP COLUMN html_content; PRAGMA user_version=2;").unwrap(); drop(db);
         let db = Storage::open(&path, &key).unwrap(); let mut loaded = Library::default(); db.load(&mut loaded).unwrap();
         assert_eq!(loaded.clips[0].content, "existing plain note"); assert!(loaded.clips[0].html.is_none()); assert!(path.with_extension("schema-v2.bak").exists());
-        assert_eq!(db.connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4); drop(db); std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(db.connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA); drop(db); std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn metadata_load_preserves_originals_and_is_small_for_image_history() {
@@ -769,7 +812,7 @@ mod tests {
         let newer = dir.join("newer.db");
         let db = Storage::open(&newer, &[3u8; 32]).unwrap();
         db.connection
-            .execute_batch("PRAGMA user_version=5")
+            .execute_batch("PRAGMA user_version=6")
             .unwrap();
         drop(db);
         assert!(Storage::open(&newer, &[3u8; 32]).is_err());
@@ -797,6 +840,92 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// cargo test --release --lib storage::tests::bench_image_heavy_startup -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_image_heavy_startup() {
+        let (dir, path) = temp(); let key = [31u8; 32];
+        let db = Storage::open(&path, &key).unwrap();
+        db.connection.execute_batch("BEGIN;
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1199)
+            INSERT INTO clips(id,title,kind,text_content,image_png,created_at,last_used_at,favorite,custom_title) SELECT 'img'||i,'Image '||i,'image',NULL,randomblob(250000),100000+i,NULL,0,0 FROM n;
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<7999)
+            INSERT INTO clips(id,title,kind,text_content,image_png,created_at,last_used_at,favorite,custom_title) SELECT 'txt'||i,'Text '||i,'text',hex(randomblob(150)),NULL,i,NULL,0,0 FROM n;
+            COMMIT; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        drop(db);
+        to_v4_layout(&path, &key);
+        let time = |label: &str| {
+            let db = unmigrated(&path, &key);
+            let started = std::time::Instant::now();
+            let mut library = Library::default(); db.load_metadata(&mut library).unwrap();
+            eprintln!("{label}: {} clips in {:?}", library.clips.len(), started.elapsed());
+        };
+        time("v4 layout"); time("v4 layout");
+        let size = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |meta| meta.len()) / 1_000_000;
+        eprintln!("before migration: {} MB", size(&path));
+        let started = std::time::Instant::now();
+        drop(Storage::open(&path, &key).unwrap());
+        eprintln!("migration to v5: {:?}, after: {} MB, WAL {} MB", started.elapsed(), size(&path), size(&dir.join("library.db-wal")));
+        time("v5 layout"); time("v5 layout");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The database as it is, without migrations.
+    fn unmigrated(path: &std::path::Path, key: &[u8]) -> Storage {
+        let connection = Connection::open(path).unwrap();
+        connection.execute_batch(&format!("PRAGMA key = \"x'{}'\";", &*key_hex(key))).unwrap();
+        Storage { connection }
+    }
+
+    /// Rewrites a current database into the v4 column order (image_png before the metadata).
+    fn to_v4_layout(path: &std::path::Path, key: &[u8]) {
+        let db = unmigrated(path, key);
+        db.connection.execute_batch("PRAGMA foreign_keys=OFF; BEGIN;
+            CREATE TABLE clips_v4(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, text_content TEXT, image_png BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER, favorite INTEGER NOT NULL, source_app_id TEXT REFERENCES source_apps(id), html_content TEXT, custom_title INTEGER NOT NULL DEFAULT 0 CHECK(custom_title IN (0,1)), CHECK((text_content IS NULL) != (image_png IS NULL)));
+            INSERT INTO clips_v4(rowid,id,title,kind,text_content,image_png,created_at,last_used_at,favorite,source_app_id,html_content,custom_title) SELECT rowid,id,title,kind,text_content,image_png,created_at,last_used_at,favorite,source_app_id,html_content,custom_title FROM clips;
+            DROP TABLE clips; ALTER TABLE clips_v4 RENAME TO clips;
+            CREATE INDEX clips_retention ON clips(favorite,created_at); CREATE INDEX clips_source_app ON clips(source_app_id);
+            PRAGMA user_version=4; COMMIT; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+
+    #[test]
+    fn v5_migration_keeps_every_clip_relation_and_tie_order() {
+        let (dir, path) = temp(); let key = [37u8; 32];
+        let mut db = Storage::open(&path, &key).unwrap();
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut png), &[0, 169, 230, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+        let category_id = uuid::Uuid::new_v4().to_string();
+        let mut image = Clip::captured(format!("data:image/png;base64,{}", STANDARD.encode(&png)));
+        image.source_app = Some(SourceApp { id: "app".into(), name: "Paint".into(), icon: Some(format!("data:image/png;base64,{}", STANDARD.encode(&png))) });
+        let mut text = Clip::captured("Åäö".into()); text.html = Some("<b>Åäö</b>".into()); text.favorite = true; text.custom_title = true; text.title = "Named".into();
+        // Equal timestamps: the list falls back to insertion order, which the rebuild must keep.
+        let mut tied = Clip::captured("tied".into());
+        for clip in [&mut image, &mut text, &mut tied] { clip.created_at = 5_000; clip.category_ids = vec![category_id.clone()]; }
+        let mut library = Library::default();
+        library.clips = vec![Arc::new(tied), Arc::new(text), Arc::new(image)];
+        library.categories.push(Category { id: category_id.clone(), name: "Kept".into(), color: "#00a9e6".into(), clip_order: library.clips.iter().map(|clip| clip.id.clone()).collect() });
+        db.save_changes(&Library::default(), &library).unwrap();
+        let image_id = library.clips[2].id.clone();
+        db.write_thumbnail(&image_id, b"thumb").unwrap();
+        let mut before = Library::default(); db.load(&mut before).unwrap();
+        drop(db);
+        to_v4_layout(&path, &key);
+        let db = Storage::open(&path, &key).unwrap();
+        assert_eq!(db.connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+        let columns: Vec<String> = db.connection.prepare("SELECT name FROM pragma_table_info('clips')").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(&columns[columns.len() - 3..], ["text_content", "html_content", "image_png"]);
+        let mut after = Library::default(); db.load(&mut after).unwrap();
+        assert_eq!(after.clips, before.clips);
+        assert_eq!(after.categories, before.categories);
+        assert_eq!(db.read_thumbnail(&image_id).unwrap().as_deref(), Some(&b"thumb"[..]));
+        assert_eq!(db.connection.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(db.connection.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        drop(db);
+        // Opening again does not rebuild anything.
+        let db = Storage::open(&path, &key).unwrap(); let mut again = Library::default(); db.load(&mut again).unwrap();
+        assert_eq!(again.clips, before.clips);
+        drop(db); std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn loads_ten_thousand_clips_with_memberships_and_manual_order() {
         let (dir, path) = temp();

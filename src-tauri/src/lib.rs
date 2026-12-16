@@ -1077,6 +1077,8 @@ pub fn run() {
     // The keyboard helper must never reach Tauri, single-instance or storage setup.
     #[cfg(windows)]
     if std::env::args_os().any(|arg| arg == key_helper::ARG) { key_helper::run_helper(); }
+    // Likewise the uninstaller's call, which runs while Copyloom is closed.
+    if std::env::args_os().any(|arg| arg == autostart::REMOVE_ARG) { autostart::remove(); return; }
     startup::begin();
     let mut context = tauri::generate_context!();
     startup::mark("context_ready");

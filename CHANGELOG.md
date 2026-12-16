@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.48 – 2026-12-16
+
+- Faster startup: the history loads without reading and decrypting every stored image. With 300 MB of images in a test history, loading went from 1.2 s to 34 ms. The first start after the update rebuilds the history once (a few seconds); clips copied meanwhile are not saved.
+- Start with Windows uses a Task Scheduler logon task instead of the Run key, so Copyloom no longer waits behind other startup apps. An existing autostart moves over automatically; the Run key is used where the task is not allowed.
+- Uninstalling removes the autostart.
+
 ## 0.1.47 – 2026-12-03
 
 - Fixed Shift+S incorrectly starting a screenshot when Win+Shift+S is selected and a Windows-key release event was missed. Screenshot detection and shortcut recording now check the current modifier state instead of relying on cached key events.

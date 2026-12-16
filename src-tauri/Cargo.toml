@@ -1,6 +1,6 @@
 [package]
 name = "copyloom"
-version = "0.1.47"
+version = "0.1.48"
 description = "Personlig clipboard-historik för Windows"
 license = "GPL-3.0-or-later"
 edition = "2021"
@@ -31,9 +31,9 @@ tauri-plugin-updater = "2"
 tray-icon = "0.25.1"
 window-vibrancy = "0.8.1"
 clipboard-win = { version = "5.4", features = ["monitor"] }
-# Same version Tauri already builds; only the Windows OCR projections and MSAA (caret position) are added.
-windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+# Same version Tauri already builds; only the Windows OCR projections, MSAA (caret position) and Task Scheduler (autostart) are added.
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_TaskScheduler", "Win32_UI_Accessibility"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # Optimize our pixel loops in debug builds without rebuilding all dependencies.
 [profile.dev.package.copyloom]
